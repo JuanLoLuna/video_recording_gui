@@ -81,3 +81,18 @@ def two_column_cells(n: int) -> list:
     """(row, block) for n indicator rows in two columns, filled column by column (left gets the extra one)."""
     half = (n + 1) // 2
     return [(i, 0) if i < half else (i - half, 1) for i in range(n)]
+
+
+def indicators_summary(rows: list) -> list:
+    """Right side of the Indicators card header: [(level, text)], e.g. [("green", "6 ok"), ("orange", "1 needs
+    attention")]; red wins over orange for the attention part. Empty when there are no rows."""
+    levels = [r[1] for r in rows]
+    out = []
+    ok = levels.count("green")
+    bad = [l for l in levels if l in ("orange", "red")]
+    if ok:
+        out.append(("green", "%d ok" % ok))
+    if bad:
+        out.append(("red" if "red" in bad else "orange",
+                    "%d need%s attention" % (len(bad), "" if len(bad) > 1 else "s")))
+    return out

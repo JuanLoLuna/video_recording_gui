@@ -77,6 +77,65 @@ def build(q):
                          self._scaled)
             p.end()
 
+    class Card(q.QFrame):
+        """A rounded, lightly shaded panel with a header row (arrow, bold title, summary on the right); a click
+        anywhere on the header opens or closes the body.  on_toggle(bool) is called on a user click."""
+
+        def __init__(self, title: str, open_: bool, on_toggle=None):
+            super().__init__()
+            self._on_toggle = on_toggle
+            self.setObjectName("card")
+            self.setStyleSheet("QFrame#card { background: #f7f7f8; border: 1px solid #dcdce0; border-radius: 8px; }"
+                               "QFrame#card QLabel, QFrame#card QToolButton { background: transparent; border: none; }")
+            v = q.QVBoxLayout(self)
+            v.setContentsMargins(10, 4, 10, 6)
+            v.setSpacing(2)
+            head = q.QWidget()
+            hl = q.QHBoxLayout(head)
+            hl.setContentsMargins(0, 0, 0, 0)
+            self.arrow = q.QToolButton()
+            self.arrow.setCheckable(True)
+            self.arrow.setChecked(bool(open_))
+            self.arrow.setAutoRaise(True)
+            self.arrow.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self.arrow.setText(title)
+            f = self.arrow.font()
+            f.setBold(True)
+            self.arrow.setFont(f)
+            self.arrow.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.summary = q.QLabel()
+            self.summary.setTextFormat(Qt.TextFormat.RichText)
+            self.summary.setStyleSheet("color: #666;")
+            hl.addWidget(self.arrow)
+            hl.addStretch(1)
+            hl.addWidget(self.summary)
+            head.setCursor(Qt.CursorShape.PointingHandCursor)
+            head.mousePressEvent = lambda e: self.arrow.toggle()
+            self.summary.mousePressEvent = lambda e: self.arrow.toggle()
+            v.addWidget(head)
+            self.body = q.QWidget()
+            self.body_layout = q.QVBoxLayout(self.body)
+            self.body_layout.setContentsMargins(0, 4, 0, 0)
+            v.addWidget(self.body)
+            self.arrow.toggled.connect(self._toggled)
+            self._apply(bool(open_))
+
+        def is_open(self) -> bool:
+            return self.arrow.isChecked()
+
+        def set_summary(self, html_text: str) -> None:
+            if html_text != self.summary.text():
+                self.summary.setText(html_text)
+
+        def _apply(self, on: bool) -> None:
+            self.arrow.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+            self.body.setVisible(on)
+
+        def _toggled(self, on: bool) -> None:
+            self._apply(on)
+            if self._on_toggle:
+                self._on_toggle(on)
+
     class StatusPanel(q.QWidget):
         """Top: one big overall line (coloured dot + text) with the red REC badge right-aligned.  Below it a
         collapsible "Indicators ▸ · n ok" box with the rows (dot | label | value) in two columns.
@@ -84,7 +143,6 @@ def build(q):
 
         def __init__(self, open_: bool = False, on_toggle=None):
             super().__init__()
-            self._on_toggle = on_toggle
             v = q.QVBoxLayout(self)
             v.setContentsMargins(0, 0, 0, 0)
             top = q.QHBoxLayout()
@@ -102,24 +160,18 @@ def build(q):
             top.addWidget(self.overall, 1)
             top.addWidget(self.badge, 0)
             v.addLayout(top)
-            self.button = q.QToolButton()
-            self.button.setCheckable(True)
-            self.button.setChecked(bool(open_))
-            self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-            self.button.setAutoRaise(True)
-            self.button.toggled.connect(self._toggled)
-            v.addWidget(self.button, 0, Qt.AlignmentFlag.AlignLeft)
+            self.card = Card("Indicators", open_, on_toggle)
             self.box = q.QWidget()
-            self.box.setStyleSheet("")
             self.grid = q.QGridLayout(self.box)
-            self.grid.setContentsMargins(8, 2, 0, 6)
+            self.grid.setContentsMargins(2, 0, 0, 2)
             self.grid.setHorizontalSpacing(8)
             self.grid.setVerticalSpacing(4)
             self.grid.setColumnStretch(2, 1)
             self.grid.setColumnStretch(6, 1)
             self.grid.setColumnMinimumWidth(3, 24)
-            self.box.setVisible(bool(open_))
-            v.addWidget(self.box)
+            self.card.body_layout.addWidget(self.box)
+            v.addSpacing(4)
+            v.addWidget(self.card)
             self.cells: list = []          # [(dot, label, value)]
             self._placed = -1
             self._last_rows = None
@@ -127,7 +179,7 @@ def build(q):
             self._retitle()
 
         def is_open(self) -> bool:
-            return self.button.isChecked()
+            return self.card.is_open()
 
         def set_overall(self, level: str, text: str, badge=None) -> None:
             key = (level, text, badge)
@@ -173,58 +225,29 @@ def build(q):
             self._retitle()
 
         def _retitle(self) -> None:
-            self.button.setText(sp.indicators_title(self.button.isChecked(), self._last_rows or []))
+            parts = ['<span style="color:%s">●</span> %s' % (sp.COLORS[level], html.escape(text))
+                     for level, text in sp.indicators_summary(self._last_rows or [])]
+            self.card.set_summary("&nbsp;&nbsp;".join(parts))
 
-        def _toggled(self, on: bool) -> None:
-            self.box.setVisible(on)
-            self._retitle()
-            if self._on_toggle:
-                self._on_toggle(on)
-
-    class DetailsSection(q.QWidget):
-        """A checkable "Details ▸/▾" button; open shows the lines in small monospace text.  on_toggle(bool) is
-        called when the user opens or closes it."""
+    class DetailsSection(Card):
+        """The Details card at the bottom: log/detail lines in small monospace text, the line count on the right."""
 
         def __init__(self, open_: bool, on_toggle=None):
-            super().__init__()
-            self._on_toggle, self._n = on_toggle, 0
-            v = q.QVBoxLayout(self)
-            v.setContentsMargins(0, 0, 0, 0)
-            self.button = q.QToolButton()
-            self.button.setCheckable(True)
-            self.button.setChecked(bool(open_))
-            self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-            self.button.setAutoRaise(True)
-            self.body = q.QLabel()
-            self.body.setWordWrap(True)
-            self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            self.body.setStyleSheet("font-family: monospace; font-size: 11px; padding: 4px 6px; "
-                                    "border: 1px solid #ccc; border-radius: 3px;")
-            self.body.setVisible(bool(open_))
-            v.addWidget(self.button, 0, Qt.AlignmentFlag.AlignLeft)
-            v.addWidget(self.body)
-            self.button.toggled.connect(self._toggled)
-            self._retitle()
-
-        def is_open(self) -> bool:
-            return self.button.isChecked()
+            super().__init__("Details", open_, on_toggle)
+            self._n = -1
+            self.text = q.QLabel()
+            self.text.setWordWrap(True)
+            self.text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.text.setStyleSheet("font-family: monospace; font-size: 11px; color: #333;")
+            self.body_layout.addWidget(self.text)
 
         def set_lines(self, lines: list) -> None:
             text = "\n".join(lines) if lines else "nothing to report"
-            if text != self.body.text():
-                self.body.setText(text)
+            if text != self.text.text():
+                self.text.setText(text)
             if len(lines) != self._n:
                 self._n = len(lines)
-                self._retitle()
-
-        def _retitle(self) -> None:
-            self.button.setText(sp.details_title(self.button.isChecked(), self._n))
-
-        def _toggled(self, on: bool) -> None:
-            self.body.setVisible(on)
-            self._retitle()
-            if self._on_toggle:
-                self._on_toggle(on)
+                self.set_summary("%d message%s" % (self._n, "" if self._n == 1 else "s") if self._n else "nothing to report")
 
     return type("Widgets", (), {"AspectLabel": AspectLabel, "StatusPanel": StatusPanel,
-                                "DetailsSection": DetailsSection})
+                                "DetailsSection": DetailsSection, "Card": Card})

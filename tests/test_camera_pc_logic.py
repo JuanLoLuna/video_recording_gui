@@ -293,9 +293,10 @@ class LoggerSwapTest(unittest.TestCase):
                                                       popen=lambda argv, **k: FakeProc(argv))
         stop = threading.Event()
 
-        def hammer():          # the supervise worker, polling as fast as it can
+        def hammer():          # the supervise worker, polling as fast as it can (taking the lock, as _supervise does)
             while not stop.is_set():
-                ctrl.logger_svc.ensure(_t.monotonic() + 1000)   # old's restart limit long passed
+                with ctrl.svc_lock:
+                    ctrl.logger_svc.ensure(_t.monotonic() + 1000)   # old's restart limit long passed
         th = threading.Thread(target=hammer, daemon=True)
         th.start()
         ctrl.apply_settings("x", "y")

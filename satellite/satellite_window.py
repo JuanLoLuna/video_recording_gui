@@ -667,7 +667,7 @@ def build_window(ctrl: Controller, settings_path: Path):
             super().__init__()
             self.setWindowTitle("Satellite cameras")
             lay = q.QVBoxLayout(self)
-            self.panel = W.StatusPanel(bool(ctrl.settings.get("indicators_open", False)), self.indicators_toggled)
+            self.panel = W.StatusPanel(bool(ctrl.settings.get("indicators_open", True)), self.indicators_toggled)
             self.boxes: list = []                 # [{"col", "pic": AspectLabel, "cap": QLabel, "seq": key}] per camera
             self.pics = q.QHBoxLayout()           # pictures side by side
             self.pics.setAlignment(Qt.AlignmentFlag.AlignLeft)

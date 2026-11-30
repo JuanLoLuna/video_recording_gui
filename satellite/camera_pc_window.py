@@ -450,7 +450,7 @@ def build_window(ctrl: Controller):
             self.setMinimumWidth(520)
             self.shown = {}
             lay = q.QVBoxLayout(self)
-            self.panel = W.StatusPanel(bool(ctrl.settings.get("indicators_open", False)), self.indicators_toggled)
+            self.panel = W.StatusPanel(bool(ctrl.settings.get("indicators_open", True)), self.indicators_toggled)
             self.cam_btn = q.QPushButton()
             self.cam_btn.clicked.connect(ctrl.toggle_camera)
             self.set_btn = q.QPushButton("Settings…")
