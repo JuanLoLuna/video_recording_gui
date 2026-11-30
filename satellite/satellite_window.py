@@ -104,7 +104,8 @@ class Controller:
         self.rs = rs
         self.settings = settings
         self.control = (make_control or rs.ThalamusControl)(settings["receiver_address"], wl.certs_dir(settings))
-        self.service = (make_service or self._default_service)()
+        self.make_service = make_service or self._default_service
+        self.service = self.make_service()
         self.clock = wl.ClockMonitor(wl.clock_log_url(settings), settings["clock_label"], network=settings.get("network", ""))
         self.q: queue.Queue = queue.Queue()
         self.busy = None             # None | "starting" | "stopping"
@@ -182,6 +183,9 @@ class Controller:
             return
         if wl.camera_list(self.settings) != old_cameras:
             self._make_previews(start=True)     # new camera count/nodes: workers are cheap, threads daemon
+            # The recording service holds its own camera list: rebuild it, or Stop processes only the old cameras
+            # (2026-11-30: two cameras recorded, but only camera 1 got its mp4 / stream check / sync CSV).
+            self.service = self.make_service()
         if plan["address_changed"]:
             url = wl.clock_log_url(self.settings)
             self.clock = wl.ClockMonitor(url, self.settings["clock_label"], network=self.settings.get("network", ""))

@@ -272,6 +272,20 @@ class ControllerApplyTests(unittest.TestCase):
         ctrl.settings_path = Path(tempfile.mkdtemp()) / "w.json"
         return sw, ctrl, svc
 
+    def test_cameras_change_rebuilds_recording_service(self):
+        # 2026-11-30: after Settings added camera 2, the receiver stored sat_cam1 and sat_cam2 but Stop processed
+        # only camera 1, because the recording service kept its old one-camera list.
+        import satellite_window as sw
+        s = wl.normalize_settings({"preview_max_fps": 0, "receiver_address": "localhost:59999",
+                                   "start_clock_server": False, "serial": "4103305000"})
+        ctrl = sw.Controller(s, make_control=FakeControl)
+        ctrl.settings_path = Path(tempfile.mkdtemp()) / "w.json"
+        self.assertEqual([c["node"] for c in ctrl.service.cameras], ["sat_cam1"])
+        ctrl.apply_settings({"cameras": wl.cameras_from_serials(["4103305000", "4103513944"]),
+                             "serial": "4103305000"})
+        self.assertEqual([(c["serial"], c["node"]) for c in ctrl.service.cameras],
+                         [("4103305000", "sat_cam1"), ("4103513944", "sat_cam2")])
+
     def test_output_dir_used_by_next_recording(self):
         sw, ctrl, svc = self.make()
         ctrl.apply_settings({"output_dir": "D:/new"})
