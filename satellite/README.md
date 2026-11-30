@@ -261,8 +261,8 @@ window, ~/venv-thalamus-new) unless something answers on port 50050, (b) switche
 (button Camera: on/off), (c) starts `clock_logger.py` with one `--server` per laptop address (labels `cable`, `router`,
 `--serve-port 50061`) unless something answers on 50061. It shows: Thalamus found/started, camera on/off, for every
 label the logger serves whether the laptop's clock answers and the round trip, and this computer's addresses (type the
-right one into the laptop window's Settings). Green = Thalamus up, camera on, a laptop answering. **Settings…** edits
-the laptop's cable and router addresses (`satellite/configs/camera_pc.local.json`, git-ignored) and restarts the clock
+right one into the laptop window's Settings). Green = Thalamus up, camera on, a laptop answering. **Settings…** switches
+the cable and router connections on/off and edits the laptop's cable and router addresses (`satellite/configs/camera_pc.local.json`, git-ignored) and restarts the clock
 logger if the window started it. Closing the window stops only what it started. Logs: `satellite/logs/`.
 Desktop launcher: copy `camera_pc_window.desktop` to ~/Desktop, replace the /home/USER placeholders with the real
 home folder, and allow launching. Tests: `python -m unittest tests.test_camera_pc_logic`; headless:

@@ -14,7 +14,7 @@ and for each laptop address whether the laptop answers (newest ping row of the l
 computer's IPv4 addresses.  On close only the children this window started are stopped.
 
 Settings: satellite/configs/camera_pc.local.json (git-ignored, created with defaults on the first run);
-"Settings..." edits the two laptop addresses.  Logs: satellite/logs/camera_thalamus.log, clock_logger.log.
+"Settings..." switches the cable and router connections on/off (use_cable, use_router) and edits their laptop addresses.  Logs: satellite/logs/camera_thalamus.log, clock_logger.log.
 
 --fake: nothing is started or contacted; canned values are shown (for screenshots).
 Threads: as in satellite_window.py: the GUI thread never blocks; workers put results on a queue drained by a
@@ -339,10 +339,12 @@ class Controller:
         self.last_camera_try = -1e9
         self.last_poll = -1e9
 
-    def apply_settings(self, cable: str, router: str):
+    def apply_settings(self, cable: str, router: str, use_cable: bool = True, use_router: bool = True):
         """Settings dialog OK: save; restart the clock logger only if this window started it."""
         self.settings["laptop_address_cable"] = cable.strip()
         self.settings["laptop_address_router"] = router.strip()
+        self.settings["use_cable"] = bool(use_cable)
+        self.settings["use_router"] = bool(use_router)
         if self.fake:
             return
         self.settings_warning = cl.save_settings(self.settings, self.settings_path)
@@ -430,18 +432,54 @@ def build_window(ctrl: Controller):
     W = sw.build(q)
 
     class SettingsDialog(q.QDialog):
+        """Connections to the laptop's clock: each one on/off with its laptop address (kept when off)."""
+
         def __init__(self, parent, s):
             super().__init__(parent)
             self.setWindowTitle("Settings")
-            form = q.QFormLayout(self)
+            self.setMinimumWidth(440)
+            v = q.QVBoxLayout(self)
+            box = q.QGroupBox("Connections to the laptop")
+            grid = q.QGridLayout(box)
+            self.use_cable = q.QCheckBox("Cable")
+            self.use_router = q.QCheckBox("Router (Wi-Fi)")
             self.cable = q.QLineEdit(s["laptop_address_cable"])
             self.router = q.QLineEdit(s["laptop_address_router"])
-            form.addRow("Laptop address (cable)", self.cable)
-            form.addRow("Laptop address (router, may be empty)", self.router)
-            bb = q.QDialogButtonBox(q.QDialogButtonBox.StandardButton.Ok | q.QDialogButtonBox.StandardButton.Cancel)
-            bb.accepted.connect(self.accept)
-            bb.rejected.connect(self.reject)
-            form.addRow(bb)
+            self.cable.setPlaceholderText("e.g. 192.168.50.20")
+            self.router.setPlaceholderText("e.g. 192.168.0.222")
+            self.use_cable.setChecked(bool(s.get("use_cable", True)))
+            self.use_router.setChecked(bool(s.get("use_router", True)))
+            for r, (chk, edit) in enumerate(((self.use_cable, self.cable), (self.use_router, self.router))):
+                chk.setMinimumWidth(130)
+                grid.addWidget(chk, r, 0)
+                grid.addWidget(q.QLabel("laptop address"), r, 1)
+                grid.addWidget(edit, r, 2)
+                chk.toggled.connect(self.check)
+                edit.textChanged.connect(self.check)
+            grid.setColumnStretch(2, 1)
+            v.addWidget(box)
+            hint = q.QLabel("A connection that is off is not pinged; its address is kept.")
+            hint.setStyleSheet("color: #777;")
+            v.addWidget(hint)
+            self.error = q.QLabel("")
+            self.error.setWordWrap(True)
+            self.error.setStyleSheet("color: #d32f2f;")
+            v.addWidget(self.error)
+            self.bb = q.QDialogButtonBox(q.QDialogButtonBox.StandardButton.Ok | q.QDialogButtonBox.StandardButton.Cancel)
+            self.bb.accepted.connect(self.accept)
+            self.bb.rejected.connect(self.reject)
+            v.addWidget(self.bb)
+            self.check()
+
+        def check(self, *_):
+            if not hasattr(self, "bb"):          # signals fire while __init__ is still building the widgets
+                return
+            self.cable.setEnabled(self.use_cable.isChecked())
+            self.router.setEnabled(self.use_router.isChecked())
+            errs = cl.validate_connections(self.use_cable.isChecked(), self.cable.text(),
+                                           self.use_router.isChecked(), self.router.text())
+            self.error.setText("\n".join(errs))
+            self.bb.button(q.QDialogButtonBox.StandardButton.Ok).setEnabled(not errs)
 
     class Window(q.QWidget):
         def __init__(self):
@@ -577,7 +615,8 @@ def build_window(ctrl: Controller):
             try:   # an exception in a Qt slot would end the whole program
                 d = self.make_settings_dialog()
                 if d.exec():
-                    ctrl.apply_settings(d.cable.text(), d.router.text())
+                    ctrl.apply_settings(d.cable.text(), d.router.text(),
+                                        d.use_cable.isChecked(), d.use_router.isChecked())
                     self.refresh()
             except Exception as exc:
                 q.QMessageBox.warning(self, "Settings", "Settings could not be opened or saved:\n%s" % _short(exc))

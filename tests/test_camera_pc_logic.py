@@ -515,3 +515,23 @@ class KeepLaptopRowsTest(unittest.TestCase):
         self.assertEqual(got, ["cable", "old"])
         got = [r["label"] for r in cl.keep_laptop_rows([{"label": "cable", "answering": False}], {"cable"})]
         self.assertEqual(got, ["cable"])     # a configured laptop that is silent stays visible (it is a problem)
+
+
+class ConnectionSwitchTest(unittest.TestCase):
+    def test_servers_follow_switches(self):
+        s = dict(cl.DEFAULT_SETTINGS, laptop_address_router="192.168.0.222")
+        self.assertEqual(cl.laptop_servers(s), [("cable", "192.168.50.20"), ("router", "192.168.0.222")])
+        self.assertEqual(cl.laptop_servers(dict(s, use_cable=False)), [("router", "192.168.0.222")])
+        self.assertEqual(cl.laptop_servers(dict(s, use_router=False)), [("cable", "192.168.50.20")])
+        self.assertEqual(cl.laptop_servers({"laptop_address_cable": "1.2.3.4"}), [("cable", "1.2.3.4")])  # old file
+        self.assertEqual(cl.laptop_servers(dict(cl.DEFAULT_SETTINGS)), [("cable", "192.168.50.20")])  # router empty
+
+    def test_validate_connections(self):
+        self.assertEqual(cl.validate_connections(True, "192.168.50.20", False, ""), [])
+        self.assertEqual(cl.validate_connections(True, "192.168.50.20", True, "192.168.0.222"), [])
+        self.assertEqual(cl.validate_connections(False, "x", True, "laptop.local"), [])
+        self.assertTrue(cl.validate_connections(False, "", False, ""))           # none on
+        self.assertTrue(cl.validate_connections(True, "", False, ""))            # on without address
+        self.assertTrue(cl.validate_connections(True, "192.168.50.999", False, ""))
+        self.assertTrue(cl.validate_connections(False, "", True, "192.168"))
+        self.assertEqual(cl.validate_connections(False, "garbage!!", True, "10.0.0.1"), [])  # off: not checked

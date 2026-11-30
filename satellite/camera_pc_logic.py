@@ -26,6 +26,8 @@ GREEN, ORANGE, RED, GREY = sp.GREEN, sp.ORANGE, sp.RED, sp.GREY
 DEFAULT_SETTINGS = {
     "laptop_address_cable": "192.168.50.20",
     "laptop_address_router": "",
+    "use_cable": True,               # ping the laptop over the cable (Settings: on/off; the address is kept when off)
+    "use_router": True,              # ping the laptop over the router (only when its address is set)
     "camera_nodes": [],              # camera nodes to switch on; [] = every THORCAM node in the satellite config
     "thalamus_port": 50050,
     "clock_log_port": 50061,
@@ -82,9 +84,29 @@ def expand(p: str) -> Path:
 
 
 def laptop_servers(settings: dict) -> list[tuple[str, str]]:
-    """[(label, laptop address)] for every non-empty laptop address (cable first)."""
+    """[(label, laptop address)] for every connection switched on (use_cable / use_router, default on) with a
+    non-empty laptop address (cable first)."""
     return [(lab, str(settings.get("laptop_address_" + lab, "")).strip()) for lab in LABELS
-            if str(settings.get("laptop_address_" + lab, "")).strip()]
+            if settings.get("use_" + lab, True) and str(settings.get("laptop_address_" + lab, "")).strip()]
+
+
+def validate_connections(use_cable: bool, cable: str, use_router: bool, router: str) -> list[str]:
+    """Problems with the Settings dialog's connections ([] = OK): at least one switched on, and every connection
+    that is on needs a plausible IPv4 address or host name."""
+    out = []
+    if not use_cable and not use_router:
+        out.append("switch on at least one connection (cable or router)")
+    for name, on, addr in (("Cable", use_cable, cable), ("Router", use_router, router)):
+        a = addr.strip()
+        if not on:
+            continue
+        if not a:
+            out.append("%s: give the laptop's address" % name)
+        elif not re.fullmatch(r"(\d{1,3}(\.\d{1,3}){3})|([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)", a) or (
+                re.fullmatch(r"[\d.]+", a) and not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", a)) or (
+                re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", a) and any(int(x) > 255 for x in a.split("."))):
+            out.append("%s: %r is not an IPv4 address or host name" % (name, a))
+    return out
 
 
 def served_labels(index_html: str) -> list[str]:
