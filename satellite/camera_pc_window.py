@@ -283,19 +283,18 @@ class Controller:
 
 
 def _qt():
-    try:
-        from thalamus import qt as q
-        return q
-    except ImportError:
-        from PyQt6 import QtWidgets, QtCore, QtGui
+    """All Qt names from PyQt6 (QtWidgets + QtCore + QtGui) in one namespace. thalamus.qt does not re-export every
+    widget the dialog needs (2026-11-30: clicking Settings... closed the window)."""
+    from PyQt6 import QtWidgets, QtCore, QtGui
 
-        class _Q:
-            pass
-        m = _Q()
-        for mod in (QtWidgets, QtCore, QtGui):
-            for k in dir(mod):
+    class _Q:
+        pass
+    m = _Q()
+    for mod in (QtGui, QtCore, QtWidgets):
+        for k in dir(mod):
+            if not k.startswith("_"):
                 setattr(m, k, getattr(mod, k))
-        return m
+    return m
 
 
 def build_window(ctrl: Controller):
@@ -357,11 +356,17 @@ def build_window(ctrl: Controller):
             self.detail.setText(v["detail"])
             self.cam_btn.setText(v["button"])
 
+        def make_settings_dialog(self):
+            return SettingsDialog(self, ctrl.settings)
+
         def open_settings(self):
-            d = SettingsDialog(self, ctrl.settings)
-            if d.exec():
-                ctrl.apply_settings(d.cable.text(), d.router.text())
-                self.refresh()
+            try:   # an exception in a Qt slot would end the whole program
+                d = self.make_settings_dialog()
+                if d.exec():
+                    ctrl.apply_settings(d.cable.text(), d.router.text())
+                    self.refresh()
+            except Exception as exc:
+                q.QMessageBox.warning(self, "Settings", "Settings could not be opened or saved:\n%s" % _short(exc))
 
         def closeEvent(self, event):
             self.timer.stop()
@@ -376,6 +381,8 @@ def main(argv=None) -> int:
     ap.add_argument("--screenshot", help="save a screenshot of the window to this PNG after --quit-after s, then quit")
     ap.add_argument("--quit-after", type=float, default=0.0, help="quit after this many seconds (0 = run until closed)")
     ap.add_argument("--fake", action="store_true", help="start and contact nothing; show canned values")
+    ap.add_argument("--screenshot-settings", metavar="PATH",
+                    help="with --fake: open the Settings dialog, save a screenshot of it to PATH, then quit")
     a = ap.parse_args(argv)
     if a.fake and not os.environ.get("QT_QPA_PLATFORM") and a.screenshot:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -391,7 +398,14 @@ def main(argv=None) -> int:
     ctrl.settings_warning = warning
     win = build_window(ctrl)
     win.show()
-    if a.screenshot or a.quit_after:
+    if a.screenshot_settings:
+        def shot_settings():
+            d = win.make_settings_dialog()
+            d.show()
+            q.QTimer.singleShot(300, lambda: (d.grab().save(a.screenshot_settings),
+                                              print("screenshot:", a.screenshot_settings), app.quit()))
+        q.QTimer.singleShot(500, shot_settings)
+    elif a.screenshot or a.quit_after:
         def finish():
             if a.screenshot:
                 win.grab().save(a.screenshot)
