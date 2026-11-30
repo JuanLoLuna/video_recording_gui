@@ -105,6 +105,7 @@ class ManagedProcess:
         if self.before_start:
             self.before_start()
         self.cwd.mkdir(parents=True, exist_ok=True)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
         kw = {"creationflags": self.creationflags} if self.creationflags else {}
         if self.env is not None:
             kw["env"] = self.env

@@ -241,3 +241,14 @@ class HiddenThalamusTests(unittest.TestCase):
             q = wp.ManagedProcess("clock", ["py"], Path(tmp), Path(tmp) / "c.log", popen=FakePopen)
             q.start(0.0)
             self.assertNotIn("env", FakePopen.instances[-1].kw)
+
+
+class LogFolderTest(unittest.TestCase):
+    def test_start_creates_missing_log_folder_outside_cwd(self):
+        # camera_pc_window runs children from the repo folder with logs in satellite/logs (2026-11-30: start failed
+        # on the satellite because that folder did not exist).
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "satellite" / "logs" / "camera_thalamus.log"
+            p = wp.ManagedProcess("camera Thalamus", ["x"], Path(d), log, popen=FakePopen)
+            p.start(0.0)
+            self.assertTrue(log.exists())
