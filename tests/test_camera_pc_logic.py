@@ -180,6 +180,46 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(cl.decide_status("found", True, self.UP, logger_state="error")[0], cl.RED)
 
 
+class PreviewLogicTest(unittest.TestCase):
+    def test_settings_defaults(self):
+        self.assertIs(cl.DEFAULT_SETTINGS["preview_enabled"], True)
+        self.assertEqual(cl.DEFAULT_SETTINGS["preview_max_fps"], 1)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            p.write_text(json.dumps({"laptop_address_cable": "10.0.0.2"}))
+            s, _ = cl.load_settings(p)
+            self.assertIs(s["preview_enabled"], True)
+            s["preview_enabled"] = False
+            self.assertIsNone(cl.save_settings(s, p))
+            self.assertIs(json.loads(p.read_text())["preview_enabled"], False)
+            self.assertFalse(list(Path(d).glob("*.tmp")))
+
+    def test_node_and_caption(self):
+        self.assertEqual(cl.preview_node("thorcam2"), "thorcam2_h264")
+        self.assertEqual(cl.preview_caption("thorcam1", 15.0, 0.1, None), "thorcam1 · 15.0 frames/s")
+        self.assertEqual(cl.preview_caption("thorcam1", 0.0, 7.2, None), "thorcam1 · no frames for 7 s")
+        self.assertEqual(cl.preview_caption("thorcam1", 0.0, None, None), "thorcam1 · no frames yet")
+        self.assertEqual(cl.preview_caption("thorcam1", 0.0, None, "stream error: x"), "thorcam1 · stream error: x")
+
+    def test_no_frames_warning(self):
+        w = cl.no_frames_warning
+        self.assertEqual(w("thorcam1", True, True, 7.4, 0), "thorcam1: no frames for 7 s")
+        self.assertIsNone(w("thorcam1", True, True, 2.9, 0))          # frames arriving
+        self.assertIsNone(w("thorcam1", True, True, 3.0, 0))          # exactly the limit: not yet
+        self.assertIsNone(w("thorcam1", False, True, 20.0, 0))        # camera not Running
+        self.assertIsNone(w("thorcam1", None, True, 20.0, 0))         # not known yet
+        self.assertIsNone(w("thorcam1", True, False, 20.0, 0))        # previews off
+        self.assertEqual(w("thorcam2", True, True, None, 5.0), "thorcam2: no frames for 5 s")  # never had one
+        self.assertIsNone(w("thorcam2", True, True, None, 1.0))
+
+    def test_with_frame_warnings(self):
+        self.assertEqual(cl.with_frame_warnings(cl.GREEN, "ok", ["a: no frames for 5 s", "b: no frames for 6 s"]),
+                         (cl.ORANGE, "a: no frames for 5 s; b: no frames for 6 s"))
+        self.assertEqual(cl.with_frame_warnings(cl.GREEN, "ok", []), (cl.GREEN, "ok"))
+        self.assertEqual(cl.with_frame_warnings(cl.RED, "bad", ["a: x"]), (cl.RED, "bad"))
+        self.assertEqual(cl.with_frame_warnings(cl.ORANGE, "wait", ["a: x"]), (cl.ORANGE, "wait"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -39,6 +39,7 @@ for _p in (str(_HERE.parent), str(_HERE)):
         sys.path.insert(0, _p)
 
 import camera_pc_logic as cl  # noqa: E402
+import preview as pv  # noqa: E402
 import window_processes as wp  # noqa: E402
 
 TICK_MS = 500
@@ -87,6 +88,9 @@ class Controller:
         self.last_poll = -1e9
         self.last_camera_try = -1e9
         self.control = None
+        self.previews: dict = {}               # camera -> PreviewWorker (made once connected)
+        self.preview_since: dict = {}          # camera -> when it was first seen Running with preview on
+        self.fake_pictures: dict = {}
         if fake:
             self._fill_fake()
             return
@@ -125,6 +129,10 @@ class Controller:
              "text": "laptop (cable) 192.168.50.20: answering, round trip 1.2 ms"},
             {"label": "router", "answering": False, "text": "laptop (router) 192.168.1.50: no answer for 40 s"}]
         self.addresses = [("enp3s0", ["192.168.50.10/24"]), ("wlp2s0", ["192.168.1.37/24"])]
+        w, h = cl.PREVIEW_WIDTH, cl.PREVIEW_WIDTH * 4 // 5
+        for i, n in enumerate(self.camera_nodes):    # synthetic grey gradients (a different slope per camera)
+            row = lambda y: bytes((x * (i + 1) * 255 // (w * 2) + y * 120 // h) % 256 for x in range(w))
+            self.fake_pictures[n] = (w, h, w, b"".join(row(y) for y in range(h)))
 
     # -- background jobs
     def _spawn(self, name, fn):
@@ -147,6 +155,62 @@ class Controller:
         if not self.polling:
             self.polling = True
             self._spawn("clock", self._poll_clock)
+
+    # -- previews
+    def _ensure_previews(self):
+        """Once connected: one PreviewWorker per camera on <camera>_h264 (they follow reconnects themselves)."""
+        if self.previews or self.fake or not self.connected:
+            return
+        fps = float(self.settings.get("preview_max_fps", 1) or 0)
+        if fps <= 0:
+            return
+        on = bool(self.settings.get("preview_enabled", True))
+        for n in self.camera_nodes:
+            w = pv.PreviewWorker(self.control, cl.preview_node(n), fps, cl.PREVIEW_WIDTH, enabled=on)
+            w.start()
+            self.previews[n] = w
+
+    @property
+    def preview_available(self) -> bool:
+        return self.fake or float(self.settings.get("preview_max_fps", 1) or 0) > 0
+
+    @property
+    def preview_on(self) -> bool:
+        return bool(self.settings.get("preview_enabled", True)) and self.preview_available
+
+    def set_preview(self, on: bool):
+        """Preview button: off unsubscribes every image stream; the choice is saved (atomic)."""
+        self.settings["preview_enabled"] = bool(on)
+        for w in self.previews.values():
+            w.set_enabled(on)
+        self.preview_since.clear()
+        if not self.fake:
+            warn = cl.save_settings(self.settings, self.settings_path)
+            if warn:
+                self.settings_warning = warn
+
+    def preview_snaps(self, now=None) -> dict:
+        """camera -> {"enabled", "fps", "frame_age_s", "picture", "picture_seq", "error"} (None: no worker yet)."""
+        if self.fake:
+            on = self.preview_on
+            return {n: {"enabled": on, "fps": 15.0, "frame_age_s": 0.05, "picture": self.fake_pictures[n],
+                        "picture_seq": 1, "error": None} for n in self.camera_nodes}
+        return {n: (self.previews[n].snapshot() if n in self.previews else None) for n in self.camera_nodes}
+
+    def _frame_warnings(self, snaps: dict, now: float) -> list[str]:
+        out = []
+        for n in self.camera_nodes:
+            snap = snaps.get(n)
+            running = self.camera_states.get(n)
+            on = self.preview_on and snap is not None and snap["enabled"]
+            if not (on and running):
+                self.preview_since.pop(n, None)
+                continue
+            since = self.preview_since.setdefault(n, now)
+            w = cl.no_frames_warning(n, running, on, snap["frame_age_s"], now - since)
+            if w:
+                out.append(w)
+        return out
 
     def _drain(self):
         while True:
@@ -275,6 +339,9 @@ class Controller:
             logger_state=lg["state"])
         if len(self.camera_nodes) > 1:
             text = text.replace("camera on,", "cameras on,", 1)
+        self._ensure_previews()
+        snaps = self.preview_snaps()
+        level, text = cl.with_frame_warnings(level, text, self._frame_warnings(snaps, time.monotonic()))
         if self.note and level == cl.GREEN:
             level = cl.ORANGE
         cams = cl.camera_lines(self.camera_nodes, self.camera_states)
@@ -291,12 +358,18 @@ class Controller:
         return {"level": level, "text": text, "detail": "\n".join(lines),
                 "button": ("Cameras: on" if self.camera_on else "Cameras: off") if len(self.camera_nodes) > 1
                           else ("Camera: on" if self.camera_on else "Camera: off"),
-                "note": self.note}
+                "note": self.note, "previews": snaps, "preview_on": self.preview_on,
+                "preview_available": self.preview_available}
 
     def shutdown(self):
         """Stop only the children this window started."""
         if self.fake:
             return
+        for w in self.previews.values():
+            try:
+                w.stop()
+            except Exception:
+                pass
         try:
             self.control.close()
         except Exception:
@@ -344,7 +417,8 @@ def build_window(ctrl: Controller):
         def __init__(self):
             super().__init__()
             self.setWindowTitle(TITLE)
-            self.setMinimumWidth(620)
+            self.setMinimumWidth(520)
+            self.shown = {}
             lay = q.QVBoxLayout(self)
             self.status = q.QLabel()
             self.status.setWordWrap(True)
@@ -360,12 +434,40 @@ def build_window(ctrl: Controller):
             self.cam_btn.clicked.connect(ctrl.toggle_camera)
             self.set_btn = q.QPushButton("Settings…")
             self.set_btn.clicked.connect(self.open_settings)
+            self.preview_btn = q.QPushButton()
+            self.preview_btn.setMinimumHeight(36)
+            self.preview_btn.clicked.connect(self.toggle_preview)
             row = q.QHBoxLayout()
             row.addWidget(self.cam_btn, 1)
+            row.addWidget(self.preview_btn)
             row.addWidget(self.set_btn)
             lay.addWidget(self.status)
             lay.addWidget(self.detail)
+            pics = q.QHBoxLayout()
+            self.pics, self.caps = {}, {}
+            for n in ctrl.camera_nodes:      # one picture + caption per camera, side by side
+                col = q.QVBoxLayout()
+                pic = q.QLabel("preview off")
+                pic.setAlignment(q.Qt.AlignmentFlag.AlignCenter)
+                pic.setMinimumSize(200, 160)     # may shrink on a small screen; 480x384 is the normal size
+                pic.setSizePolicy(q.QSizePolicy.Policy.Ignored, q.QSizePolicy.Policy.Ignored)
+                pic.setStyleSheet("background: #bdbdbd; color: #555; font-size: 18px;")
+                cap = q.QLabel("")
+                cap.setStyleSheet("color: #555;")
+                col.addWidget(pic, 1)
+                col.addWidget(cap)
+                pics.addLayout(col, 1)
+                self.pics[n], self.caps[n] = pic, cap
+            lay.addLayout(pics, 1)
             lay.addLayout(row)
+            if ctrl.camera_nodes:
+                scr = q.QApplication.primaryScreen()
+                avail = scr.availableGeometry() if scr else None
+                w = 480 * len(ctrl.camera_nodes) + 40
+                h = 384 + 330
+                if avail:
+                    w, h = min(w, avail.width() - 40), min(h, avail.height() - 60)
+                self.resize(w, h)
             self.timer = q.QTimer(self)
             self.timer.timeout.connect(self.refresh)
             self.timer.start(TICK_MS)
@@ -381,6 +483,39 @@ def build_window(ctrl: Controller):
             self.status.setText('<span style="color:%s">●</span> %s' % (COLORS[v["level"]], v["text"]))
             self.detail.setText(v["detail"])
             self.cam_btn.setText(v["button"])
+            self.show_previews(v)
+
+        def toggle_preview(self):
+            ctrl.set_preview(not ctrl.preview_on)
+            self.shown = {}
+            self.refresh()
+
+        def show_previews(self, v):
+            snaps = v.get("previews") or {}
+            on = bool(v.get("preview_on"))
+            self.preview_btn.setText("Preview: on" if on else "Preview: off")
+            self.preview_btn.setEnabled(bool(v.get("preview_available", True)))
+            for n, pic in self.pics.items():
+                snap = snaps.get(n)
+                cap = self.caps[n]
+                if not on or snap is None or not snap["enabled"]:
+                    cap.setText("")
+                    self.shown.pop(n, None)
+                    pic.setPixmap(q.QPixmap())
+                    pic.setText("preview off" if not on else "waiting for the camera…")
+                    continue
+                cap.setText(cl.preview_caption(n, snap["fps"], snap["frame_age_s"], snap["error"]))
+                if snap["picture"] is None:
+                    pic.setText(cap.text())
+                    continue
+                key = (snap["picture_seq"], pic.size().width(), pic.size().height())
+                if self.shown.get(n) == key:
+                    continue
+                self.shown[n] = key
+                w, h, stride, data = snap["picture"]
+                img = q.QImage(data, w, h, stride, q.QImage.Format.Format_Grayscale8).copy()
+                pic.setPixmap(q.QPixmap.fromImage(img).scaled(
+                    pic.size(), q.Qt.AspectRatioMode.KeepAspectRatio, q.Qt.TransformationMode.SmoothTransformation))
 
         def make_settings_dialog(self):
             return SettingsDialog(self, ctrl.settings)

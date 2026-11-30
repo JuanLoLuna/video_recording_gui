@@ -27,8 +27,12 @@ DEFAULT_SETTINGS = {
     "certs_dir": "~/certs",
     "clock_log_dir": "~/clock_log",
     "show_thalamus_window": False,
+    "preview_enabled": True,         # pictures of the cameras inside the window ("Preview: on/off" button)
+    "preview_max_fps": 1,            # keyframes decoded per second per camera (0 = no pictures at all)
 }
 LABELS = ("cable", "router")        # clock-logger labels, one per laptop address setting
+PREVIEW_WIDTH = 480                 # picture width in px (one picture per camera, side by side)
+NO_FRAMES_WARN_S = 3.0              # previews on, camera Running, no frames for longer than this: orange
 ANSWER_MAX_AGE_S = 10.0             # newest row older than this: "no answer for N s"
 
 
@@ -253,3 +257,42 @@ def decide_status(thalamus_state: str, camera_on: Optional[bool], laptops: list[
         names = ", ".join(l["label"] for l in laptops if l["answering"])
         return GREEN, "camera on, laptop answering (%s)" % names
     return RED, "camera on, but no laptop answering"
+
+
+
+# ---------------------------------------------------------------- camera pictures
+def preview_node(camera: str) -> str:
+    """Thalamus node whose image stream is shown for a camera: the H264 converter of that camera."""
+    return camera + "_h264"
+
+
+def preview_caption(camera: str, fps: float, frame_age_s: Optional[float], error: Optional[str]) -> str:
+    """Caption under a picture: "thorcam1 · 15.0 frames/s", else "thorcam1 · no frames for 7 s", else the
+    worker's error text (error wins when there is one and no frame is arriving)."""
+    if frame_age_s is not None and frame_age_s <= NO_FRAMES_WARN_S:
+        return "%s · %.1f frames/s" % (camera, fps)
+    if error:
+        return "%s · %s" % (camera, error)
+    if frame_age_s is None:
+        return "%s · no frames yet" % camera
+    return "%s · no frames for %.0f s" % (camera, frame_age_s)
+
+
+def no_frames_warning(camera: str, running: Optional[bool], preview_on: bool, frame_age_s: Optional[float],
+                      waiting_s: float, limit_s: float = NO_FRAMES_WARN_S) -> Optional[str]:
+    """"thorcam1: no frames for 7 s" when previews are on, the camera is Running and no frame came for more
+    than limit_s; else None. frame_age_s: seconds since the newest frame (None = none yet, then waiting_s,
+    the time the camera has been Running with the preview on, is used)."""
+    if not preview_on or not running:
+        return None
+    gap = frame_age_s if frame_age_s is not None else waiting_s
+    if gap > limit_s:
+        return "%s: no frames for %.0f s" % (camera, gap)
+    return None
+
+
+def with_frame_warnings(level: str, text: str, warnings: list[str]) -> tuple[str, str]:
+    """Green status plus frame warnings -> orange with the warnings as text; red/orange stay as they are."""
+    if warnings and level == GREEN:
+        return ORANGE, "; ".join(warnings)
+    return level, text
