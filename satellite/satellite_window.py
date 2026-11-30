@@ -14,9 +14,25 @@ the last log lines and is restarted by a later poll (at most once per 30 s).  On
 this window started are stopped.  Start/Stop call receiver_service.ReceiverService in a worker
 thread; the status line is polled every 2 s (receiver) and 10 s (satellite clock log).
 
-Settings: satellite/configs/window.local.json (git-ignored; created with these defaults on first run;
-the "Settings..." button opens it in the OS editor; changes apply after restarting the window).
-  satellite_address  IP of the satellite, where clock_logger serves its clock log      "192.168.50.10"
+Settings dialog ("Settings..." button; disabled while recording or busy): choose the connection
+("Cable" or "Router (Wi-Fi)", each with its own satellite address) and the recordings folder (with a
+Browse button).  The dialog checks the address (IPv4 or host name) and that the folder can be written
+(it is created on OK when missing); OK stays disabled while something is invalid.  On OK all changed keys
+are saved in one atomic write to the file below (other keys are kept) and applied at once, no restart:
+the next recording uses the new folder; a new satellite address is used by the clock-log fetch
+immediately, the receiver config is regenerated, and a receiver Thalamus started by this window is stopped
+and started again with it (in a worker; the window reconnects).  A receiver that was already running
+(not started here) keeps the old address; the window says so in orange.  Everything else below is
+edited in the file only.  --screenshot-settings PATH opens the dialog, saves a picture of it and quits.
+
+Settings: satellite/configs/window.local.json (git-ignored; created with these defaults on first run).
+  network            "cable" or "router": which satellite address is used (shown in the status line) "cable"
+  satellite_address_cable   satellite IP on the cable link                                  "192.168.50.10"
+  satellite_address_router  satellite IP or host name on the router (Wi-Fi), e.g. 192.168.0.130  ""
+  satellite_address  DERIVED, do not edit: the chosen network's address; where clock_logger serves its
+                     clock log.  A file that has only satellite_address is migrated on load: starting
+                     with 192.168.50. -> network cable and that cable address, else network router
+                     and that router address.
   clock_log_port     port of that clock log server                                      50061
   clock_label        clock-log label to use; "" = the only one, and if several are listed
                      "router" when present else the first (the label is shown in the status line)
@@ -107,6 +123,64 @@ class Controller:
         self.result_line = None      # (level, text) of the last start/stop
         self.close_after_stop = False
         self.settings_warning = None
+        self.notice = None           # (level, text) shown under the status line (e.g. restart hint)
+        self.restarting = False      # the receiver is being restarted for a new satellite address
+        self.clock_gen = 0           # bumped when the clock-log address changes (old results are dropped)
+
+    def can_change_settings(self) -> bool:
+        return self.busy is None and not self.recording and not self.restarting
+
+    def receiver_started_here(self) -> bool:
+        p = self.recv_svc.proc
+        return p is not None and p.alive
+
+    def apply_settings(self, updates: dict) -> None:
+        """Apply saved settings live (GUI thread, cheap; the receiver restart runs in a worker)."""
+        if not updates:
+            return
+        old_address = self.settings["satellite_address"]
+        self.settings.update(updates)           # make_services' closures hold this same dict
+        new_address = self.settings["satellite_address"]
+        self.notice = None
+        if "network" in updates:
+            self.settings["satellite_address"] = new_address = self.settings[
+                "satellite_address_" + self.settings["network"]]
+        running = self.connected or self.service_states.get("receiver", {}).get("state") in ("found", "started")
+        plan = wl.restart_plan(old_address, new_address, self.receiver_started_here(), running)
+        if not plan["address_changed"]:
+            return
+        url = wl.clock_log_url(self.settings)
+        self.clock = wl.ClockMonitor(url, self.settings["clock_label"])
+        self.clock_gen += 1
+        self.clock_result = None
+        self.last_clock_poll = -1e9
+        if hasattr(self.service, "clock_log_url"):
+            self.service.clock_log_url = url
+        if plan["restart_receiver"]:
+            self.restarting = True
+            self.step = "restarting receiver for the new satellite address…"
+            self._spawn("restart", self._restart_receiver)
+        elif plan["warn_not_started_here"]:
+            self.notice = (wl.ORANGE, wl.RESTART_WARNING)
+
+    def _restart_receiver(self):
+        """Worker: stop our receiver Thalamus, drop the connection, start it again with the new config."""
+        deadline = time.monotonic() + 40.0
+        while self.supervising and time.monotonic() < deadline:   # let a running supervise finish
+            time.sleep(0.2)
+        proc = self.recv_svc.proc
+        if proc is not None:
+            proc.stop()
+        try:
+            self.control.close()
+        except Exception:
+            pass
+        if proc is not None:
+            proc.proc, proc.t_start = None, None      # a deliberate stop is not a crash
+        self.recv_svc.last_error = None
+        self.camera_on = None
+        self.last_camera_try = -1e9
+        return self._supervise()   # starts it (config rewritten by before_start); later polls connect
 
     def set_preview(self, on: bool):
         """Preview button: off unsubscribes the image stream completely; the choice is remembered."""
@@ -193,13 +267,14 @@ class Controller:
         if now - self.last_receiver_poll >= RECEIVER_POLL_S:
             self.last_receiver_poll = now
             self._poll_receiver(now)
-            if not self.supervising and self.busy is None:
+            if not self.supervising and self.busy is None and not self.restarting:
                 self.supervising = True
                 self._spawn("supervise", self._supervise)
         if now - self.last_clock_poll >= CLOCK_POLL_S and not self.fetching:
             self.last_clock_poll = now
             self.fetching = True
-            self._spawn("clock", self.clock.poll)
+            mon, gen = self.clock, self.clock_gen
+            self._spawn("clock", lambda: (gen, mon.poll()))
 
     def _drain(self, now):
         while True:
@@ -209,7 +284,15 @@ class Controller:
                 return
             if name == "clock":
                 self.fetching = False
-                self.clock_result = res
+                gen, res = res
+                if gen == self.clock_gen:
+                    self.clock_result = res
+            elif name == "restart":
+                self.restarting = False
+                self.supervising = False
+                self.step = None
+                if res.get("error"):
+                    self.receiver_error = res["error"]
             elif name == "supervise":
                 self.supervising = False
                 self.step = None
@@ -318,7 +401,7 @@ class Controller:
             "busy": self.busy, "receiver_connected": self.connected, "recording": recording,
             "elapsed_s": (now - self.rec_t0) if self.rec_t0 is not None else 0,
             "rate_bps": self.growth.rate_bps, "stalled_s": self.growth.stalled_s(now),
-            "clock": self.clock_result, "step": self.step, "camera_on": self.camera_on, "stream": stream,
+            "clock": self.clock_result, "network": self.settings.get("network"), "step": self.step, "camera_on": self.camera_on, "stream": stream,
             "clock_server_note": next((st["text"] for k, st in states.items()
                                        if k == "clock" and st["state"] in ("found", "started")), None),
             "service_errors": service_errors})
@@ -328,7 +411,8 @@ class Controller:
                               (self.clock_result or {}).get("error")) if e]
         return {"level": level, "text": text, "detail": " | ".join(detail),
                 "button": "Stop recording" if recording else "Start recording",
-                "button_enabled": self.busy is None, "result": self.result_line, "preview": snap}
+                "button_enabled": self.busy is None, "result": self.result_line, "preview": snap,
+                "settings_enabled": self.can_change_settings(), "notice": self.notice}
 
     def shutdown(self):
         """Stop only the children this window started (receiver Thalamus, clock server)."""
@@ -343,6 +427,112 @@ class Controller:
                 svc.shutdown()
             except Exception:
                 pass
+
+
+def _qt_widgets(*names):
+    """Widget classes from thalamus.qt (the window's Qt), falling back to PyQt6.QtWidgets."""
+    import thalamus.qt as tq
+    out = []
+    for n in names:
+        cls = getattr(tq, n, None)
+        if cls is None:
+            from PyQt6 import QtWidgets
+            cls = getattr(QtWidgets, n)
+        out.append(cls)
+    return out
+
+
+def build_settings_dialog(settings: dict, parent=None):
+    """The Settings dialog (Qt only; all checks are in window_logic). dialog.values() -> dict with
+    network, address_cable, address_router, output_dir."""
+    (QDialog, QVBoxLayout, QHBoxLayout, QRadioButton, QLineEdit, QPushButton, QLabel, QGroupBox,
+     QDialogButtonBox, QFileDialog) = _qt_widgets(
+        "QDialog", "QVBoxLayout", "QHBoxLayout", "QRadioButton", "QLineEdit", "QPushButton", "QLabel",
+        "QGroupBox", "QDialogButtonBox", "QFileDialog")
+
+    class SettingsDialog(QDialog):
+        def __init__(self):
+            super().__init__(parent)
+            self.setWindowTitle("Settings")
+            self.setMinimumWidth(520)
+            lay = QVBoxLayout(self)
+            box = QGroupBox("Connection to the satellite")
+            bl = QVBoxLayout(box)
+            self.radio, self.addr = {}, {}
+            for net, placeholder in (("cable", "e.g. 192.168.50.10"), ("router", "e.g. 192.168.0.130")):
+                row = QHBoxLayout()
+                r = QRadioButton(wl.NETWORK_NAMES[net])
+                r.setMinimumWidth(130)
+                e = QLineEdit(settings.get("satellite_address_" + net, ""))
+                e.setPlaceholderText(placeholder)
+                r.toggled.connect(self.check)
+                e.textChanged.connect(self.check)
+                row.addWidget(r)
+                row.addWidget(QLabel("satellite address"))
+                row.addWidget(e, 1)
+                bl.addLayout(row)
+                self.radio[net], self.addr[net] = r, e
+            self.radio[settings.get("network") if settings.get("network") in wl.NETWORKS else "cable"].setChecked(True)
+            lay.addWidget(box)
+            box2 = QGroupBox("Recordings folder")
+            fl = QHBoxLayout(box2)
+            self.folder = QLineEdit(str(settings.get("output_dir", "")))
+            self.folder.textChanged.connect(self.check)
+            browse = QPushButton("Browse…")
+            browse.clicked.connect(self.browse)
+            fl.addWidget(self.folder, 1)
+            fl.addWidget(browse)
+            lay.addWidget(box2)
+            self.error = QLabel("")
+            self.error.setWordWrap(True)
+            self.error.setStyleSheet("color: #d32f2f;")
+            lay.addWidget(self.error)
+            self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+            self.buttons.accepted.connect(self.try_accept)
+            self.buttons.rejected.connect(self.reject)
+            lay.addWidget(self.buttons)
+            self.check()
+
+        def network(self):
+            return "router" if self.radio["router"].isChecked() else "cable"
+
+        def values(self) -> dict:
+            return {"network": self.network(), "address_cable": self.addr["cable"].text().strip(),
+                    "address_router": self.addr["router"].text().strip(), "output_dir": self.folder.text().strip()}
+
+        def problems(self, create=False) -> list:
+            out = []
+            for net in wl.NETWORKS:
+                text = self.addr[net].text()
+                if net == self.network() or text.strip():
+                    err = wl.validate_address(text)
+                    if err:
+                        out.append("%s address: %s" % (wl.NETWORK_NAMES[net], err))
+            err = wl.validate_output_dir(self.folder.text(), create=create)
+            if err:
+                out.append("Recordings folder: %s" % err)
+            return out
+
+        def check(self, *_):
+            if not hasattr(self, "buttons"):   # signals fire while __init__ is still building the widgets
+                return
+            errs = self.problems()
+            self.error.setText("\n".join(errs))
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(not errs)
+
+        def browse(self):
+            d = QFileDialog.getExistingDirectory(self, "Recordings folder", self.folder.text())
+            if d:
+                self.folder.setText(d)
+
+        def try_accept(self):
+            errs = self.problems(create=True)   # creates the folder when missing
+            if errs:
+                self.error.setText("\n".join(errs))
+                return
+            self.accept()
+
+    return SettingsDialog()
 
 
 def build_window(ctrl: Controller, settings_path: Path):
@@ -378,10 +568,15 @@ def build_window(ctrl: Controller, settings_path: Path):
             self.preview_btn = QPushButton()
             self.preview_btn.setEnabled(ctrl.preview is not None)
             self.preview_btn.clicked.connect(self.toggle_preview)
+            self.settings_btn = QPushButton("Settings…")
+            self.settings_btn.clicked.connect(self.open_settings)
+            self.notice = QLabel("")
+            self.notice.setWordWrap(True)
             row = QHBoxLayout()
             row.addWidget(self.button, 1)
             row.addWidget(self.preview_btn)
-            for w in (self.status, self.detail, row, self.result, self.preview, self.caption):
+            row.addWidget(self.settings_btn)
+            for w in (self.status, self.detail, self.notice, row, self.result, self.preview, self.caption):
                 lay.addLayout(w) if isinstance(w, QHBoxLayout) else lay.addWidget(w)
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.refresh)
@@ -395,18 +590,31 @@ def build_window(ctrl: Controller, settings_path: Path):
             except Exception as exc:  # the window must never crash
                 v = {"level": wl.RED, "text": "internal error: %s" % wl._short(exc), "detail": "",
                      "button": self.button.text() or "Start recording", "button_enabled": True, "result": None,
-                     "preview": None}
+                     "preview": None, "settings_enabled": False, "notice": None}
             self.status.setText('<span style="color:%s">●</span> %s' % (COLORS[v["level"]], v["text"]))
             self.detail.setText(v["detail"])
             self.detail.setVisible(bool(v["detail"]))
             self.button.setText(v["button"])
             self.button.setEnabled(v["button_enabled"])
+            self.settings_btn.setEnabled(v.get("settings_enabled", False))
+            notice = v.get("notice")
+            self.notice.setVisible(bool(notice))
+            if notice:
+                self.notice.setText(notice[1])
+                self.notice.setStyleSheet("color: %s;" % COLORS[notice[0]])
             if v["result"]:
                 lvl, txt = v["result"]
                 self.result.setText(txt)
                 self.result.setStyleSheet("color: %s;" % COLORS[lvl])
             self.show_preview(v.get("preview"))
             self.maybe_close()
+
+        def open_settings(self):
+            if not ctrl.can_change_settings():
+                return
+            dlg = build_settings_dialog(ctrl.settings, self)
+            if dlg.exec():
+                save_and_apply(ctrl, dlg.values())
 
         def toggle_preview(self):
             if ctrl.preview:
@@ -476,16 +684,41 @@ def build_window(ctrl: Controller, settings_path: Path):
     return Window()
 
 
+def save_and_apply(ctrl: Controller, values: dict) -> dict:
+    """Save the changed keys in one atomic write, then apply them live. Returns the changed keys."""
+    updates = wl.settings_updates(ctrl.settings, values["network"], values["address_cable"],
+                                  values["address_router"], values["output_dir"])
+    if updates:
+        warn = wl.update_settings(updates, ctrl.settings_path)
+        if warn:
+            ctrl.settings_warning = warn
+        ctrl.apply_settings(updates)
+    return updates
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Satellite cameras window")
     ap.add_argument("--settings", default=str(wl.SETTINGS_PATH))
     ap.add_argument("--screenshot", help="save a screenshot of the window to this PNG after --quit-after s, then quit")
     ap.add_argument("--quit-after", type=float, default=0.0, help="quit after this many seconds (0 = run until closed)")
+    ap.add_argument("--screenshot-settings", help="open the Settings dialog, save a screenshot of it to this PNG, quit")
     a = ap.parse_args(argv)
     settings_path = Path(a.settings)
     settings, warning = wl.load_settings(settings_path)
     from thalamus.qt import QApplication, QTimer
     app = QApplication(sys.argv[:1])
+    if a.screenshot_settings:
+        dlg = build_settings_dialog(settings)
+        dlg.show()
+
+        def shot():
+            dlg.grab().save(a.screenshot_settings)
+            print("screenshot:", a.screenshot_settings)
+            app.quit()
+        QTimer.singleShot(500, shot)
+        app.exec()
+        sys.stdout.flush()
+        os._exit(0)
     ctrl = Controller(settings)
     ctrl.settings_path = settings_path
     ctrl.settings_warning = warning

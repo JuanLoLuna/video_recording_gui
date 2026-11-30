@@ -1,0 +1,219 @@
+"""Pure logic of the satellite camera-computer window (no Qt, no thalamus, no network; tests:
+tests/test_camera_pc_logic.py): settings, child command lines, `ip -4 -br addr` parsing, clock-log rows
+-> "answering / no answer" text, and the colour decision."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+_HERE = Path(__file__).resolve().parent
+SETTINGS_PATH = _HERE / "configs" / "camera_pc.local.json"
+LOGS_DIR = _HERE / "logs"
+GREEN, ORANGE, RED = "green", "orange", "red"
+
+DEFAULT_SETTINGS = {
+    "laptop_address_cable": "192.168.50.20",
+    "laptop_address_router": "",
+    "camera_node": "thorcam1",
+    "thalamus_port": 50050,
+    "clock_log_port": 50061,
+    "certs_dir": "~/certs",
+    "clock_log_dir": "~/clock_log",
+    "show_thalamus_window": False,
+}
+LABELS = ("cable", "router")        # clock-logger labels, one per laptop address setting
+ANSWER_MAX_AGE_S = 10.0             # newest row older than this: "no answer for N s"
+
+
+# ---------------------------------------------------------------- settings
+def load_settings(path: Path = SETTINGS_PATH) -> tuple[dict, Optional[str]]:
+    """Settings with defaults filled in (missing keys added, unknown keys kept). First run: the file is
+    created. A damaged file is NOT overwritten: defaults are used and a warning is returned."""
+    path = Path(path)
+    s = dict(DEFAULT_SETTINGS)
+    warning = None
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+            s.update(data)
+            if set(DEFAULT_SETTINGS) - set(data):   # migration: add the new keys to the file
+                warning = save_settings(s, path)
+        except (OSError, ValueError) as exc:
+            return s, "settings file %s unreadable (%s); using defaults, file left as it is" % (path, exc)
+    else:
+        warning = save_settings(s, path)
+    return s, warning
+
+
+def save_settings(settings: dict, path: Path = SETTINGS_PATH) -> Optional[str]:
+    """Atomic write (temp file + rename). Returns a warning text on failure, else None."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return None
+    except OSError as exc:
+        return "could not save %s: %s" % (path, exc)
+
+
+def expand(p: str) -> Path:
+    return Path(os.path.expanduser(str(p)))
+
+
+def laptop_servers(settings: dict) -> list[tuple[str, str]]:
+    """[(label, laptop address)] for every non-empty laptop address (cable first)."""
+    return [(lab, str(settings.get("laptop_address_" + lab, "")).strip()) for lab in LABELS
+            if str(settings.get("laptop_address_" + lab, "")).strip()]
+
+
+def served_labels(index_html: str) -> list[str]:
+    """Labels the clock logger serves, from its index page ("<label>_ping.csv" links), in page order."""
+    out = []
+    for lab in re.findall(r"([A-Za-z0-9_.-]+?)_ping\.csv", index_html or ""):
+        if lab not in out:
+            out.append(lab)
+    return out
+
+
+def labels_to_poll(configured: list[tuple[str, str]], served: list[str]) -> list[tuple[str, str]]:
+    """Configured (label, address) pairs, plus every label the running logger serves that is not configured
+    (a logger started by hand, e.g. label "laptop"); those show "started outside this window" as the address."""
+    out = list(configured)
+    known = {lab for lab, _ in configured}
+    out += [(lab, "(logger started outside this window)") for lab in served if lab not in known]
+    return out
+
+
+# ---------------------------------------------------------------- child command lines
+def thalamus_command(launch_script: Path) -> list[str]:
+    return ["bash", str(launch_script)]
+
+
+def thalamus_env(settings: dict, python: str = sys.executable, base: Optional[dict] = None) -> dict:
+    """Env of the camera Thalamus child: THALAMUS_PYTHON (launch_satellite.sh otherwise picks an old venv),
+    THALAMUS_PORT and THALAMUS_CERTS from the settings; QT_QPA_PLATFORM=offscreen unless the Thalamus window
+    is wanted (then it is removed, since this process may have set it)."""
+    env = dict(os.environ if base is None else base)
+    env["THALAMUS_PYTHON"] = str(python)
+    env["THALAMUS_PORT"] = str(int(settings["thalamus_port"]))
+    env["THALAMUS_CERTS"] = str(expand(settings["certs_dir"]))
+    if settings.get("show_thalamus_window"):
+        env.pop("QT_QPA_PLATFORM", None)
+    else:
+        env["QT_QPA_PLATFORM"] = "offscreen"
+    return env
+
+
+def clock_logger_command(python: str, script: Path, settings: dict) -> list[str]:
+    cmd = [str(python), str(script)]
+    for label, addr in laptop_servers(settings):
+        cmd += ["--server", "%s=%s:%d" % (label, addr, 50050)]
+    cmd += ["--out", str(expand(settings["clock_log_dir"])), "--duration-s", "0",
+            "--serve-port", str(int(settings["clock_log_port"]))]
+    return cmd
+
+
+# ---------------------------------------------------------------- this computer's addresses
+def parse_ip_br_addr(text: str) -> list[tuple[str, list[str]]]:
+    """`ip -4 -br addr` -> [(interface, ["192.168.50.10/24", ...])], loopback and address-less lines skipped.
+    Line: "enp3s0  UP  192.168.50.10/24 10.0.0.5/24"."""
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0] == "lo":
+            continue
+        addrs = [p for p in parts[2:] if "." in p and p[0].isdigit()]
+        if addrs:
+            out.append((parts[0], addrs))
+    return out
+
+
+def local_addresses() -> list[tuple[str, list[str]]]:
+    res = subprocess.run(["ip", "-4", "-br", "addr"], capture_output=True, text=True, timeout=5)
+    return parse_ip_br_addr(res.stdout)
+
+
+def addresses_text(addrs: list[tuple[str, list[str]]]) -> str:
+    if not addrs:
+        return "this computer: no IPv4 address found"
+    return "this computer's address (type it into the laptop window): " + "; ".join(
+        "%s %s" % (iface, ", ".join(a.split("/")[0] for a in lst)) for iface, lst in addrs)
+
+
+# ---------------------------------------------------------------- clock log -> answering text
+def parse_ping_tail(csv_text: str) -> Optional[dict]:
+    """Last data row of <label>_ping.csv text (header + rows) -> {t1_ns, t4_ns, rtt_ms}; None if no row.
+    rtt_ns is blank when the server sends no CLK1 trailer (Sleeve server.exe): then t4 - t1 is used."""
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+    for r in reversed(rows):
+        try:
+            t1, t4 = int(r["t1"]), int(r["t4"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        try:
+            rtt_ns = float(r["rtt_ns"])
+        except (KeyError, TypeError, ValueError):
+            rtt_ns = float(t4 - t1)
+        return {"t1_ns": t1, "t4_ns": t4, "rtt_ms": rtt_ns / 1e6}
+    return None
+
+
+def laptop_state(label: str, address: str, row: Optional[dict], now_mono_ns: int,
+                 error: Optional[str] = None, max_age_s: float = ANSWER_MAX_AGE_S) -> dict:
+    """{label, answering (bool), text}. row: parse_ping_tail result; now_mono_ns: this computer's
+    time.monotonic_ns() (the logger stamps rows with the same clock)."""
+    name = "laptop (%s) %s" % (label, address)
+    if error is not None:
+        return {"label": label, "answering": False, "text": "%s: clock log not readable (%s)" % (name, error)}
+    if row is None:
+        return {"label": label, "answering": False, "text": "%s: no ping recorded yet" % name}
+    age = max(0.0, (now_mono_ns - row["t4_ns"]) / 1e9)
+    if age <= max_age_s:
+        return {"label": label, "answering": True,
+                "text": "%s: answering, round trip %.1f ms" % (name, row["rtt_ms"])}
+    return {"label": label, "answering": False, "text": "%s: no answer for %.0f s" % (name, age)}
+
+
+# ---------------------------------------------------------------- status colour
+def decide_status(thalamus_state: str, camera_on: Optional[bool], laptops: list[dict],
+                  has_servers: bool = True, thalamus_error: Optional[str] = None,
+                  logger_state: Optional[str] = None) -> tuple[str, str]:
+    """(colour, one-line text).
+    red:    Thalamus error, no laptop address, clock logger error, or (laptop addresses set and) no laptop answering
+            once everything else is up.
+    orange: anything starting or unknown yet (Thalamus starting, node not found/connecting yet, camera off,
+            clock log not polled yet).
+    green:  Thalamus up (found/started), camera on, at least one laptop answering."""
+    if thalamus_state == "error":
+        return RED, "camera Thalamus problem: " + (thalamus_error or "not running")
+    if thalamus_state in ("starting", "unknown"):
+        return ORANGE, "starting the camera Thalamus…"
+    if thalamus_state == "off":
+        return ORANGE, "camera Thalamus is not running"
+    if camera_on is None:
+        return ORANGE, "connecting to Thalamus, waiting for the camera node…"
+    if not camera_on:
+        return ORANGE, "camera is off (switching on)"
+    if not has_servers:
+        return RED, "no laptop address set (Settings…)"
+    if logger_state == "error":
+        return RED, "clock logger problem"
+    if logger_state in ("starting", "unknown", "off"):
+        return ORANGE, "starting the clock logger…"
+    if not laptops:
+        return ORANGE, "waiting for the first clock-log reading…"
+    if any(l["answering"] for l in laptops):
+        names = ", ".join(l["label"] for l in laptops if l["answering"])
+        return GREEN, "camera on, laptop answering (%s)" % names
+    return RED, "camera on, but no laptop answering"

@@ -7,7 +7,9 @@ import csv
 import itertools
 import json
 import os
+import re
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -22,7 +24,10 @@ import clock_logger  # noqa: E402
 SETTINGS_PATH = _HERE / "configs" / "window.local.json"
 DEFAULT_CERTS = _HERE / "certs"
 DEFAULTS = {
-    "satellite_address": "192.168.50.10",
+    "network": "cable",
+    "satellite_address_cable": "192.168.50.10",
+    "satellite_address_router": "",
+    "satellite_address": "192.168.50.10",      # always derived: the chosen network's address
     "output_dir": "C:/thalamus_recordings/satellite",
     "serial": "4103305000",
     "expected_fps": 15,
@@ -38,6 +43,10 @@ DEFAULTS = {
     "preview_max_fps": 1,
     "preview_enabled": True,
 }
+NETWORKS = ("cable", "router")
+NETWORK_NAMES = {"cable": "Cable", "router": "Router (Wi-Fi)"}
+CABLE_PREFIX = "192.168.50."
+CONNECTION_KEYS = ("network", "satellite_address_cable", "satellite_address_router", "satellite_address")
 PREFERRED_LABEL = "router"
 CLOCK_TAIL_S = 120          # seconds of clock-log rows kept for the fit
 STALE_CLOCK_S = 10.0        # newest clock sample older than this -> orange
@@ -65,7 +74,26 @@ def load_settings(path: Path | str = SETTINGS_PATH) -> tuple[dict, Optional[str]
             raise ValueError("top level is not an object")
     except (OSError, ValueError) as exc:
         return dict(DEFAULTS), "settings file %s unusable (%s); using defaults" % (path, exc)
-    return {**DEFAULTS, **data}, None
+    return normalize_settings(data), None
+
+
+def normalize_settings(data: dict) -> dict:
+    """Defaults for missing keys, migration of a file that only has satellite_address (starts with
+    192.168.50. -> network cable with that cable address, else network router with that router address),
+    and satellite_address derived from the chosen network."""
+    merged = {**DEFAULTS, **data}
+    if merged.get("network") not in NETWORKS or "network" not in data:
+        legacy = data.get("satellite_address")
+        if "network" not in data and isinstance(legacy, str) and legacy.strip():
+            legacy = legacy.strip()
+            net = "cable" if legacy.startswith(CABLE_PREFIX) else "router"
+            merged["network"] = net
+            if "satellite_address_" + net not in data:
+                merged["satellite_address_" + net] = legacy
+        elif merged.get("network") not in NETWORKS:
+            merged["network"] = DEFAULTS["network"]
+    merged["satellite_address"] = merged["satellite_address_" + merged["network"]]
+    return merged
 
 
 def save_settings(settings: dict, path: Path | str = SETTINGS_PATH) -> None:
@@ -76,19 +104,110 @@ def save_settings(settings: dict, path: Path | str = SETTINGS_PATH) -> None:
     os.replace(tmp, path)
 
 
-def update_setting(key: str, value, path: Path | str = SETTINGS_PATH) -> Optional[str]:
-    """Change one key in the settings file, keeping everything else the user wrote (the file is re-read, not
-    rebuilt from memory). Returns a warning text when it could not be saved."""
+def update_settings(updates: dict, path: Path | str = SETTINGS_PATH) -> Optional[str]:
+    """Change several keys in ONE atomic write (temp file + replace), keeping everything else the user wrote
+    (the file is re-read, not rebuilt from memory). Returns a warning text when it could not be saved."""
     path = Path(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else dict(DEFAULTS)
         if not isinstance(data, dict):
             raise ValueError("top level is not an object")
-        data[key] = value
+        data.update(updates)
         save_settings(data, path)
     except (OSError, ValueError) as exc:
-        return "could not save %s to %s: %s" % (key, path, exc)
+        return "could not save %s to %s: %s" % (", ".join(updates), path, exc)
     return None
+
+
+def update_setting(key: str, value, path: Path | str = SETTINGS_PATH) -> Optional[str]:
+    """Change one key in the settings file (see update_settings)."""
+    return update_settings({key: value}, path)
+
+
+# ---------------------------------------------------------------- settings dialog logic
+_HOST_LABEL = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def validate_address(text: str) -> Optional[str]:
+    """None when text is a plausible IPv4 address or hostname, else a short error text."""
+    t = (text or "").strip()
+    if not t:
+        return "address is empty"
+    if re.fullmatch(r"[0-9.]+", t):
+        parts = t.split(".")
+        if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 and len(p) <= 3 for p in parts):
+            return "not a valid IPv4 address (four numbers 0-255, e.g. 192.168.0.130)"
+        return None
+    if len(t) > 253 or not all(_HOST_LABEL.match(p) for p in t.split(".")):
+        return "not a valid address or host name (no spaces, no port, no http://)"
+    return None
+
+
+def validate_output_dir(text: str, create: bool = False) -> Optional[str]:
+    """None when recordings can be written to the folder, else a short error text.
+    create=False (typing in the dialog): nothing is created; the nearest existing parent folder must be
+    writable (a small temp file is created and deleted there).
+    create=True (OK pressed): the folder is created (os.makedirs) when missing, then checked the same way."""
+    t = (text or "").strip()
+    if not t:
+        return "folder is empty"
+    if not os.path.isabs(t):
+        return "give the full path (e.g. C:/thalamus_recordings/satellite)"
+    p = Path(t)
+    if p.exists() and not p.is_dir():
+        return "%s is a file, not a folder" % t
+    if create and not p.exists():
+        try:
+            os.makedirs(p, exist_ok=True)
+        except OSError as exc:
+            return "cannot create folder: %s" % (exc.strerror or exc)
+    probe = p
+    while not probe.exists():
+        if probe.parent == probe:
+            return "folder not found (drive missing?)"
+        probe = probe.parent
+    if not probe.is_dir():
+        return "%s is a file, not a folder" % probe
+    try:
+        fd, name = tempfile.mkstemp(prefix=".write_test_", dir=str(probe))
+        os.close(fd)
+        os.remove(name)
+    except OSError as exc:
+        return "folder is not writable: %s" % (exc.strerror or exc)
+    return None
+
+
+def settings_updates(current: dict, network: str, address_cable: str, address_router: str,
+                     output_dir: str) -> dict:
+    """Keys of the Settings dialog that differ from `current` (normalised settings), ready for
+    update_settings. When any connection key changes, all four are included (satellite_address derived)."""
+    if network not in NETWORKS:
+        raise ValueError("unknown network %r" % network)
+    cable, router, folder = address_cable.strip(), address_router.strip(), output_dir.strip()
+    new = {"network": network, "satellite_address_cable": cable, "satellite_address_router": router,
+           "satellite_address": cable if network == "cable" else router}
+    out = {}
+    if any(new[k] != current.get(k) for k in CONNECTION_KEYS):
+        out.update(new)
+    if folder != current.get("output_dir"):
+        out["output_dir"] = folder
+    return out
+
+
+def restart_plan(old_address: str, new_address: str, receiver_started_here: bool,
+                 receiver_running: bool = True) -> dict:
+    """What a change of satellite address needs.  Keys:
+    address_changed; regenerate_config (rewrite the receiver config with the new address, always when it
+    changed); restart_receiver (receiver Thalamus was started by this window: stop it, start it with the new
+    config, reconnect); warn_not_started_here (a receiver is running but was not started by this window: it
+    keeps the old address until the user restarts it)."""
+    changed = old_address != new_address
+    return {"address_changed": changed, "regenerate_config": changed,
+            "restart_receiver": changed and receiver_started_here,
+            "warn_not_started_here": changed and not receiver_started_here and receiver_running}
+
+
+RESTART_WARNING = "receiver Thalamus was not started by this window: restart it to use the new satellite address"
 
 
 def clock_log_url(settings: dict) -> str:
@@ -247,7 +366,7 @@ def fmt_elapsed(s: float) -> str:
 
 def decide_status(s: dict) -> tuple[str, str]:
     """(level, text) from a status dict. Keys (all optional):
-    busy None|'starting'|'stopping'; receiver_connected; recording; elapsed_s; rate_bps; stalled_s;
+    busy None|'starting'|'stopping'; network ('cable'|'router', shown as "network: cable"); receiver_connected; recording; elapsed_s; rate_bps; stalled_s;
     clock None (not fetched yet) or the ClockMonitor.poll() dict;
     stream (preview worker: {running, fps, age_s, arriving}; replaces camera_on);
     step (what the setup worker is doing, e.g. "starting receiver…": orange); camera_on True/False/None;
@@ -277,6 +396,9 @@ def decide_status(s: dict) -> tuple[str, str]:
             worse(ORANGE)
             txt += " – clock log %d s old" % round(clock["age_s"])
         parts.append(txt)
+
+    if s.get("network"):
+        parts.append("network: %s" % s["network"])
 
     if s.get("receiver_connected"):
         parts.append("receiver connected")

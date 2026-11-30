@@ -239,10 +239,36 @@ Under the box: "picture 0.8 s old"; older than 5 s it greys out and says "no pic
 every 5 s. The status line shows `frames N/s` (frames arriving over the last 5 s); orange if the camera is on but no frames came for 5 s.
 It does not touch recording (a separate stream subscription).
 
-Settings live in `satellite/configs/window.local.json` (git-ignored, created with defaults on first run; changes apply after a restart;
-a settings dialog will replace editing it); every key is described at the top of `satellite_window.py`. Logic without Qt is in
-`window_logic.py` and `window_processes.py`; tests: `python -m unittest tests.test_window_logic tests.test_window_processes`.
-Headless check: `QT_QPA_PLATFORM=offscreen python satellite/satellite_window.py --screenshot out.png --quit-after 12`.
+**Settings…** (button next to Record; greyed out while recording): choose **Cable** or **Router (Wi-Fi)**, each with its own
+satellite address (the satellite camera computer window shows the satellite's addresses), and the **recordings folder**
+(Browse…; created if missing, checked writable). OK applies at once: the next recording goes to the new folder; a new
+address switches the clock log and restarts the receiver Thalamus if this window started it (if it was already running,
+an orange line says to restart it). The status line shows "network: cable" or "network: router".
+Everything is saved in `satellite/configs/window.local.json` (git-ignored); other keys (serial, fps…) stay file-only and
+are described at the top of `satellite_window.py`. Logic without Qt is in `window_logic.py` and `window_processes.py`;
+tests: `python -m unittest tests.test_window_logic tests.test_window_processes tests.test_window_settings`.
+Headless check: `QT_QPA_PLATFORM=offscreen python satellite/satellite_window.py --screenshot out.png --quit-after 12`
+(`--screenshot-settings out.png` for the dialog).
+
+## Satellite camera computer window (on the satellite)
+
+One window on the satellite replaces starting things there by hand:
+
+    satellite/camera_pc_window.sh        (or the desktop launcher satellite/camera_pc_window.desktop)
+
+On opening it (a) starts the camera Thalamus off screen with `launch_satellite.sh` (using the python that runs the
+window, ~/venv-thalamus-new) unless something answers on port 50050, (b) switches the camera node `thorcam1` on
+(button Camera: on/off), (c) starts `clock_logger.py` with one `--server` per laptop address (labels `cable`, `router`,
+`--serve-port 50061`) unless something answers on 50061. It shows: Thalamus found/started, camera on/off, for every
+label the logger serves whether the laptop's clock answers and the round trip, and this computer's addresses (type the
+right one into the laptop window's Settings). Green = Thalamus up, camera on, a laptop answering. **Settings…** edits
+the laptop's cable and router addresses (`satellite/configs/camera_pc.local.json`, git-ignored) and restarts the clock
+logger if the window started it. Closing the window stops only what it started. Logs: `satellite/logs/`.
+Desktop launcher: copy `camera_pc_window.desktop` to ~/Desktop, replace the /home/USER placeholders with the real
+home folder, and allow launching. Tests: `python -m unittest tests.test_camera_pc_logic`; headless:
+`QT_QPA_PLATFORM=offscreen python satellite/camera_pc_window.py --fake --screenshot out.png --quit-after 5`.
+Checked 2026-11-30 on the satellite (offscreen, Thalamus and a hand-started clock logger already running): found both,
+camera on, laptop answering (label `laptop`, round trip 3.4 ms), green. Starting the children itself: NOT yet checked.
 
 ## Open items (UNVERIFIED unless stated)
 

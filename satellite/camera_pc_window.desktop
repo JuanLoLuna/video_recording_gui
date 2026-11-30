@@ -1,0 +1,10 @@
+[Desktop Entry]
+# Copy this file to ~/Desktop, then right-click it and choose "Allow Launching" (mark it trusted).
+# Change the path below if the repo is not in ~/repos/video_recording_gui.
+Type=Application
+Name=Satellite camera computer
+Comment=Camera Thalamus, camera on, clock logger, status
+Exec=/home/USER/repos/video_recording_gui/satellite/camera_pc_window.sh
+Path=/home/USER/repos/video_recording_gui
+Terminal=false
+Categories=Utility;

@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Satellite camera computer window: one status line, nothing to start by hand.
+
+Run on the SATELLITE camera computer (Ubuntu), e.g. from the desktop launcher or:
+
+    satellite/camera_pc_window.sh [--screenshot PATH --quit-after SECONDS] [--fake]
+
+On opening, workers (a) start the camera Thalamus (bash satellite/launch_satellite.sh) unless something
+already answers on localhost:thalamus_port, (b) connect to it with the TLS certificates and switch the camera
+node (camera_node, "thorcam1") on, retrying until the node exists, (c) start satellite/clock_logger.py unless
+something already answers on localhost:clock_log_port.  Status is polled every ~3 s: Thalamus, camera node,
+and for each laptop address whether the laptop answers (newest ping row of the local clock log), plus this
+computer's IPv4 addresses.  On close only the children this window started are stopped.
+
+Settings: satellite/configs/camera_pc.local.json (git-ignored, created with defaults on the first run);
+"Settings..." edits the two laptop addresses.  Logs: satellite/logs/camera_thalamus.log, clock_logger.log.
+
+--fake: nothing is started or contacted; canned values are shown (for screenshots).
+Threads: as in satellite_window.py: the GUI thread never blocks; workers put results on a queue drained by a
+0.5 s QTimer.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import queue
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+for _p in (str(_HERE.parent), str(_HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import camera_pc_logic as cl  # noqa: E402
+import window_processes as wp  # noqa: E402
+
+TICK_MS = 500
+POLL_S = 3.0
+CAMERA_RETRY_S = 10.0
+CLOCK_HTTP_TIMEOUT_S = 2.0
+COLORS = {cl.GREEN: "#2e9e44", cl.ORANGE: "#e08a00", cl.RED: "#d32f2f"}
+TITLE = "Satellite camera computer"
+
+
+def _short(exc, n=160):
+    s = "%s: %s" % (type(exc).__name__, exc)
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def fetch_ping_tail(port: int, label: str, tail: int = 3) -> str:
+    url = "http://127.0.0.1:%d/%s_ping.csv?tail=%d" % (port, label, tail)
+    with urllib.request.urlopen(url, timeout=CLOCK_HTTP_TIMEOUT_S) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+class Controller:
+    def __init__(self, settings: dict, settings_path: Path = cl.SETTINGS_PATH, fake: bool = False,
+                 make_control=None):
+        self.settings, self.settings_path, self.fake = settings, Path(settings_path), fake
+        self.q: queue.Queue = queue.Queue()
+        self.settings_warning = None
+        self.note = None                       # orange one-off note (e.g. restart the clock logger yourself)
+        self.camera_wanted = True
+        self.camera_on = None
+        self.connected = False
+        self.control_error = None
+        self.states = {"thalamus": {"state": "unknown", "text": "camera Thalamus: not checked yet", "error": None},
+                       "logger": {"state": "unknown", "text": "clock logger: not checked yet", "error": None}}
+        self.laptops: list[dict] = []
+        self.clock_error = None
+        self.addresses: list = []
+        self.step = None
+        self.supervising = self.polling = False
+        self.last_poll = -1e9
+        self.last_camera_try = -1e9
+        self.control = None
+        if fake:
+            self._fill_fake()
+            return
+        import receiver_service as rs
+        port = int(settings["thalamus_port"])
+        self.control = (make_control or rs.ThalamusControl)("localhost:%d" % port, cl.expand(settings["certs_dir"]))
+        self.make_services()
+
+    # -- children
+    def make_services(self):
+        s, py = self.settings, sys.executable
+        port, cport = int(s["thalamus_port"]), int(s["clock_log_port"])
+        thal = wp.ManagedProcess(
+            "camera Thalamus", cl.thalamus_command(_HERE / "launch_satellite.sh"), _HERE.parent,
+            cl.LOGS_DIR / "camera_thalamus.log", env=cl.thalamus_env(s, py))
+        self.thal_svc = wp.Service("camera Thalamus", lambda: wp.port_open("127.0.0.1", port), thal)
+        proc = self._logger_proc()
+        self.logger_svc = wp.Service("clock logger", lambda: wp.port_open("127.0.0.1", cport), proc,
+                                     enabled=proc is not None)
+
+    def _logger_proc(self):
+        if not cl.laptop_servers(self.settings):    # clock_logger.py needs at least one --server
+            return None
+        return wp.ManagedProcess(
+            "clock logger", cl.clock_logger_command(sys.executable, _HERE / "clock_logger.py", self.settings),
+            _HERE.parent, cl.LOGS_DIR / "clock_logger.log")
+
+    def _fill_fake(self):
+        self.states = {"thalamus": {"state": "found", "text": "camera Thalamus: found running", "error": None},
+                       "logger": {"state": "started", "text": "clock logger: started here", "error": None}}
+        self.connected, self.camera_on = True, True
+        self.laptops = [
+            {"label": "cable", "answering": True,
+             "text": "laptop (cable) 192.168.50.20: answering, round trip 1.2 ms"},
+            {"label": "router", "answering": False, "text": "laptop (router) 192.168.1.50: no answer for 40 s"}]
+        self.addresses = [("enp3s0", ["192.168.50.10/24"]), ("wlp2s0", ["192.168.1.37/24"])]
+
+    # -- background jobs
+    def _spawn(self, name, fn):
+        def run():
+            try:
+                self.q.put((name, fn()))
+            except Exception as exc:
+                self.q.put((name, {"error": _short(exc)}))
+        threading.Thread(target=run, daemon=True, name="campc-" + name).start()
+
+    def tick(self, now=None):
+        now = time.monotonic() if now is None else now
+        self._drain()
+        if self.fake or now - self.last_poll < POLL_S:
+            return
+        self.last_poll = now
+        if not self.supervising:
+            self.supervising = True
+            self._spawn("supervise", self._supervise)
+        if not self.polling:
+            self.polling = True
+            self._spawn("clock", self._poll_clock)
+
+    def _drain(self):
+        while True:
+            try:
+                name, res = self.q.get_nowait()
+            except queue.Empty:
+                return
+            if name == "supervise":
+                self.supervising = False
+                self.states = res.get("states", self.states)
+                self.connected = res.get("connected", False)
+                self.camera_on = res.get("camera_on")
+                self.control_error = res.get("error")
+                self.step = res.get("step")
+            elif name == "clock":
+                self.polling = False
+                self.laptops = res.get("laptops", [])
+                self.clock_error = res.get("error")
+                self.addresses = res.get("addresses", self.addresses)
+            elif name == "restart":
+                self.note = res.get("note")
+
+    def _supervise(self):
+        now = time.monotonic()
+        states = {"thalamus": self.thal_svc.ensure(now), "logger": self.logger_svc.ensure(now)}
+        out = {"states": states, "connected": False, "camera_on": None, "error": None, "step": None}
+        if states["thalamus"]["state"] not in ("found", "started"):
+            return out
+        node = self.settings["camera_node"]
+        try:
+            if not self.control.connected:
+                self.control.connect()          # bounded by its own timeout; raises ServiceError
+            out["connected"] = True
+            cam = self.control.get_node(node)
+            if cam is None:
+                out["error"] = "Thalamus has no node %r yet (retrying)" % node
+                return out
+            on = bool(cam.get("Running"))
+            if on != self.camera_wanted and now - self.last_camera_try >= CAMERA_RETRY_S:
+                self.last_camera_try = now
+                self.control.set_node_property(node, "Running", self.camera_wanted)
+                on = self.camera_wanted
+            out["camera_on"] = on
+        except Exception as exc:
+            out["error"] = _short(exc, 200)
+            try:
+                self.control.close()
+            except Exception:
+                pass
+        return out
+
+    def _poll_clock(self):
+        s, laptops, err = self.settings, [], None
+        served = []
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:%d/" % int(s["clock_log_port"]),
+                                        timeout=CLOCK_HTTP_TIMEOUT_S) as r:
+                served = cl.served_labels(r.read().decode("utf-8", "replace"))
+        except Exception:
+            pass                       # logger not up yet: only the configured labels are shown
+        for label, addr in cl.labels_to_poll(cl.laptop_servers(s), served):
+            row, e = None, None
+            try:
+                row = cl.parse_ping_tail(fetch_ping_tail(int(s["clock_log_port"]), label))
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:      # 404: the logger has not written this label yet
+                    e = _short(exc, 80)
+            except Exception as exc:
+                e = _short(exc, 80)
+            laptops.append(cl.laptop_state(label, addr, row, time.monotonic_ns(), e))
+        try:
+            addrs = cl.local_addresses()
+        except Exception as exc:
+            addrs, err = [], "could not list addresses: " + _short(exc, 80)
+        return {"laptops": laptops, "addresses": addrs, "error": err}
+
+    def toggle_camera(self):
+        self.camera_wanted = not bool(self.camera_on)
+        self.last_camera_try = -1e9
+        self.last_poll = -1e9
+
+    def apply_settings(self, cable: str, router: str):
+        """Settings dialog OK: save; restart the clock logger only if this window started it."""
+        self.settings["laptop_address_cable"] = cable.strip()
+        self.settings["laptop_address_router"] = router.strip()
+        if self.fake:
+            return
+        self.settings_warning = cl.save_settings(self.settings, self.settings_path)
+        svc = self.logger_svc
+        external = self.states["logger"]["state"] == "found"
+        if not external:
+            old = svc.proc
+
+            def restart():
+                if old is not None:
+                    old.stop()
+                svc.proc = self._logger_proc()      # new command line; t_start None: starts at the next poll
+                svc.enabled = svc.proc is not None
+                svc.last_error = None
+                return {"note": None}
+            self._spawn("restart", restart)
+            self.last_poll = -1e9
+        else:
+            self.note = "laptop addresses saved; the clock logger was not started by this window: restart it yourself"
+        self.last_poll = -1e9
+
+    def view(self):
+        t, lg = self.states["thalamus"], self.states["logger"]
+        level, text = cl.decide_status(
+            t["state"], self.camera_on, self.laptops,
+            has_servers=bool(cl.laptop_servers(self.settings)), thalamus_error=t.get("error"),
+            logger_state=lg["state"])
+        if self.note and level == cl.GREEN:
+            level = cl.ORANGE
+        node = self.settings["camera_node"]
+        cam = ("camera node %s: not known yet" % node if self.camera_on is None
+               else "camera node %s: %s" % (node, "running" if self.camera_on else "off"))
+        lines = [t["text"] + (" (%s)" % t["error"] if t.get("error") else ""),
+                 cam + (" (%s)" % self.control_error if self.control_error else ""),
+                 lg["text"] + (" (%s)" % lg["error"] if lg.get("error") else "")]
+        lines += [l["text"] for l in self.laptops] or (
+            ["no laptop address set (Settings…)"] if not cl.laptop_servers(self.settings) else [])
+        lines.append(cl.addresses_text(self.addresses))
+        for extra in (self.note, self.settings_warning, self.clock_error):
+            if extra:
+                lines.append(extra)
+        return {"level": level, "text": text, "detail": "\n".join(lines),
+                "button": "Camera: on" if self.camera_on else "Camera: off",
+                "note": self.note}
+
+    def shutdown(self):
+        """Stop only the children this window started."""
+        if self.fake:
+            return
+        try:
+            self.control.close()
+        except Exception:
+            pass
+        for svc in (self.logger_svc, self.thal_svc):
+            try:
+                svc.shutdown()
+            except Exception:
+                pass
+
+
+def _qt():
+    try:
+        from thalamus import qt as q
+        return q
+    except ImportError:
+        from PyQt6 import QtWidgets, QtCore, QtGui
+
+        class _Q:
+            pass
+        m = _Q()
+        for mod in (QtWidgets, QtCore, QtGui):
+            for k in dir(mod):
+                setattr(m, k, getattr(mod, k))
+        return m
+
+
+def build_window(ctrl: Controller):
+    q = _qt()
+
+    class SettingsDialog(q.QDialog):
+        def __init__(self, parent, s):
+            super().__init__(parent)
+            self.setWindowTitle("Settings")
+            form = q.QFormLayout(self)
+            self.cable = q.QLineEdit(s["laptop_address_cable"])
+            self.router = q.QLineEdit(s["laptop_address_router"])
+            form.addRow("Laptop address (cable)", self.cable)
+            form.addRow("Laptop address (router, may be empty)", self.router)
+            bb = q.QDialogButtonBox(q.QDialogButtonBox.StandardButton.Ok | q.QDialogButtonBox.StandardButton.Cancel)
+            bb.accepted.connect(self.accept)
+            bb.rejected.connect(self.reject)
+            form.addRow(bb)
+
+    class Window(q.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle(TITLE)
+            self.setMinimumWidth(620)
+            lay = q.QVBoxLayout(self)
+            self.status = q.QLabel()
+            self.status.setWordWrap(True)
+            self.status.setTextFormat(q.Qt.TextFormat.RichText)
+            f = self.status.font()
+            f.setPointSize(15)
+            self.status.setFont(f)
+            self.detail = q.QLabel()
+            self.detail.setWordWrap(True)
+            self.detail.setStyleSheet("color: #555;")
+            self.cam_btn = q.QPushButton()
+            self.cam_btn.setMinimumHeight(36)
+            self.cam_btn.clicked.connect(ctrl.toggle_camera)
+            self.set_btn = q.QPushButton("Settings…")
+            self.set_btn.clicked.connect(self.open_settings)
+            row = q.QHBoxLayout()
+            row.addWidget(self.cam_btn, 1)
+            row.addWidget(self.set_btn)
+            lay.addWidget(self.status)
+            lay.addWidget(self.detail)
+            lay.addLayout(row)
+            self.timer = q.QTimer(self)
+            self.timer.timeout.connect(self.refresh)
+            self.timer.start(TICK_MS)
+            self.refresh()
+
+        def refresh(self):
+            try:
+                ctrl.tick()
+                v = ctrl.view()
+            except Exception as exc:  # the window must never crash
+                v = {"level": cl.RED, "text": "internal error: %s" % _short(exc), "detail": "",
+                     "button": self.cam_btn.text() or "Camera: off"}
+            self.status.setText('<span style="color:%s">●</span> %s' % (COLORS[v["level"]], v["text"]))
+            self.detail.setText(v["detail"])
+            self.cam_btn.setText(v["button"])
+
+        def open_settings(self):
+            d = SettingsDialog(self, ctrl.settings)
+            if d.exec():
+                ctrl.apply_settings(d.cable.text(), d.router.text())
+                self.refresh()
+
+        def closeEvent(self, event):
+            self.timer.stop()
+            event.accept()
+
+    return Window()
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=TITLE)
+    ap.add_argument("--settings", default=str(cl.SETTINGS_PATH))
+    ap.add_argument("--screenshot", help="save a screenshot of the window to this PNG after --quit-after s, then quit")
+    ap.add_argument("--quit-after", type=float, default=0.0, help="quit after this many seconds (0 = run until closed)")
+    ap.add_argument("--fake", action="store_true", help="start and contact nothing; show canned values")
+    a = ap.parse_args(argv)
+    if a.fake and not os.environ.get("QT_QPA_PLATFORM") and a.screenshot:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    settings_path = Path(a.settings)
+    if a.fake:
+        settings, warning = dict(cl.DEFAULT_SETTINGS), None   # fake mode never writes the settings file
+        settings["laptop_address_router"] = "192.168.1.50"
+    else:
+        settings, warning = cl.load_settings(settings_path)
+    q = _qt()
+    app = q.QApplication(sys.argv[:1])
+    ctrl = Controller(settings, settings_path, fake=a.fake)
+    ctrl.settings_warning = warning
+    win = build_window(ctrl)
+    win.show()
+    if a.screenshot or a.quit_after:
+        def finish():
+            if a.screenshot:
+                win.grab().save(a.screenshot)
+                print("screenshot:", a.screenshot)
+                print("status:", ctrl.view()["text"])
+            app.quit()
+        q.QTimer.singleShot(int((a.quit_after or 3.0) * 1000), finish)
+    rc = app.exec()
+    ctrl.shutdown()
+    sys.stdout.flush()
+    os._exit(rc)  # ThalamusThread's worker thread is not a daemon and blocks a normal exit
+
+
+if __name__ == "__main__":
+    sys.exit(main())
