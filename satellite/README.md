@@ -281,3 +281,16 @@ camera on, laptop answering (label `laptop`, round trip 3.4 ms), green. Starting
   Not run against a real Thalamus recording yet; the parser was tested only on synthetic files built from `proto/thalamus.proto`.
 - UNVERIFIED: the exact pip wheel name and the full list of offline dependencies; confirm on the releases page.
 - Not tested: launching Thalamus itself (needs the Windows machines and a camera).
+
+## Two satellite cameras (2026-11-30)
+
+Camera 1 = UI124xSE-M serial 4103305000 (satellite node thorcam1), camera 2 = serial 4103513944 (thorcam2), both on
+the same satellite. Satellite: `configs/satellite_thorcam.json` has both; the satellite camera computer window
+switches every camera on, shows a line and a live picture per camera (Preview: on/off), and turns orange when a
+running camera sends no frames for 3 s. Laptop: Settings > "Camera serials (in order)" (e.g. `4103305000,
+4103513944`); camera i is received as `sat_cam<i>`. One Record/Stop records all cameras into one file
+`recording_<time>_satellite.thalamus`; at Stop each camera gets `<stem>_sat<serial>-0000.mp4`, its stream check
+and its sync CSV (one clock fit for all cameras), and the manifest lists the cameras. With one camera every file
+name is as before. The laptop window shows one picture and frames/s per camera.
+NOT yet tested with two cameras end to end. Bandwidth: both cameras are USB 2.0 (about 157 Mbit/s raw each); if
+they drop frames on the same USB controller, move one to the satellite's Thunderbolt/USB4 port (a separate controller).

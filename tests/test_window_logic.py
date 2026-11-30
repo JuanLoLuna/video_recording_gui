@@ -238,6 +238,57 @@ class ResultLineTests(unittest.TestCase):
         self.assertEqual(wl.start_result_line({"ok": True, "warnings": ["w"]})[0], "orange")
 
 
+class MultiCameraStatusAndResultTests(unittest.TestCase):
+    base = {"receiver_connected": True, "clock": {"ok": True, "uncertainty_ms": 1.0, "age_s": 1}}
+
+    def status(self, a1, a2, running=True):
+        import preview_logic as pl
+        st = pl.streams_status(running, [{"index": 1, "serial": "4103305000", "fps": 15.0, "age_s": a1},
+                                         {"index": 2, "serial": "4103513944", "fps": 14.6, "age_s": a2}])
+        return wl.decide_status(dict(self.base, stream=st))
+
+    def test_green_when_both_arrive(self):
+        lvl, txt = self.status(0.1, 0.2)
+        self.assertEqual(lvl, "green")
+        self.assertIn("frames 15/15/s", txt)
+
+    def test_names_the_stalled_camera(self):
+        lvl, txt = self.status(0.1, 5.0)
+        self.assertEqual(lvl, "orange")
+        self.assertIn("camera 2 (sat4103513944): no frames for 5 s", txt)
+        self.assertNotIn("camera 1 (", txt)
+        self.assertIn("camera 1 (sat4103305000): no frames", self.status(None, 0.1)[1])
+
+    def test_preview_off_uses_file_growth(self):
+        lvl, txt = wl.decide_status(dict(self.base, recording=True, elapsed_s=5, stalled_s=1.0, rate_bps=2e6))
+        self.assertEqual(lvl, "green")
+        lvl, txt = wl.decide_status(dict(self.base, recording=True, elapsed_s=5, stalled_s=4.0, rate_bps=0))
+        self.assertEqual(lvl, "orange")
+        self.assertIn("file not growing", txt)
+
+    def test_result_line_two_cameras(self):
+        cams = [{"serial": "1", "frames": 952, "fps": 15.0, "verdict": "ok", "mp4_ok": True},
+                {"serial": "2", "frames": 950, "fps": 15.0, "verdict": "ok", "mp4_ok": True}]
+        res = {"ok": True, "frames": 952, "mp4_ok": True, "verdict": "ok", "output_dir": "D:/rec",
+               "manifest": "m.json", "cameras": cams}
+        lvl, txt = wl.stop_result_line(res, lambda p: {"sync": {"synced": True, "uncertainty_ms": 1.0}})
+        self.assertEqual(lvl, "green")
+        self.assertEqual(txt, "Saved: cam1 952 frames 15.00 fps ok · cam2 950 frames 15.00 fps ok · synced ±1.0 ms · D:/rec")
+
+    def test_result_line_two_cameras_one_bad(self):
+        cams = [{"frames": 952, "fps": 15.0, "verdict": "ok", "mp4_ok": True},
+                {"frames": 400, "fps": 7.5, "verdict": "fps_low", "mp4_ok": False, "mp4_error": "av"}]
+        res = {"ok": True, "output_dir": "D:/r", "cameras": cams}
+        lvl, txt = wl.stop_result_line(res)
+        self.assertEqual(lvl, "orange")
+        self.assertIn("cam2 400 frames 7.50 fps stream check: fps_low · mp4 FAILED: av", txt)
+
+    def test_result_line_one_camera_list_unchanged(self):
+        res = {"ok": True, "frames": 10, "mp4_ok": True, "verdict": "ok", "output_dir": "D:/r",
+               "cameras": [{"frames": 10, "fps": 15.0, "verdict": "ok", "mp4_ok": True}]}
+        self.assertEqual(wl.stop_result_line(res)[1], "Saved: 10 frames · NOT synced: no sync information · D:/r")
+
+
 if __name__ == "__main__":
     unittest.main()
 

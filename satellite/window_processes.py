@@ -30,12 +30,42 @@ def resolve(path: str | Path, base: Path = _HERE) -> Path:
 
 # ---------------------------------------------------------------- config and command lines
 def generate_receiver_config(template: dict, satellite_address: str,
-                             port: int = SATELLITE_THALAMUS_PORT) -> dict:
-    """Copy of the template with "<satellite_address>:<port>" as the Address of every REMOTE node."""
+                             port: int = SATELLITE_THALAMUS_PORT, cameras: Optional[list] = None) -> dict:
+    """Copy of the template with "<satellite_address>:<port>" as the Address of every REMOTE node.
+
+    cameras: list of {"serial": ..., "satellite_node": "thorcamN"} in order (None = the template as it is,
+    which is one camera).  Camera i (1-based) gets the REMOTE nodes "sat_cam<i>" (Node "<satellite_node>_h264")
+    and "sat_cam<i>_preview" (Node "<satellite_node>"), and one storage Sources entry "sat_cam<i>".  The
+    template stays one-camera: extra cameras are clones of its "sat_cam1" / "sat_cam1_preview" nodes and of
+    the first Sources entry (same flags).  With one camera on "thorcam1" the result is the plain template copy."""
     cfg = copy.deepcopy(template)
     for node in cfg.get("nodes", []):
         if node.get("type") == "REMOTE":
             node["Address"] = "%s:%d" % (satellite_address, port)
+    if not cameras:
+        return cfg
+    nodes = cfg.get("nodes", [])
+    by_name = {n.get("name"): n for n in nodes}
+    cam1, prev1 = by_name.get("sat_cam1"), by_name.get("sat_cam1_preview")
+    out = []
+    for node in nodes:
+        out.append(node)
+        if node is prev1 or (node is cam1 and prev1 is None):
+            for i, cam in enumerate(cameras, 1):
+                sat = cam["satellite_node"]
+                for base, suffix, remote in ((cam1, "", sat + "_h264"), (prev1, "_preview", sat)):
+                    if base is None:
+                        continue
+                    n = base if i == 1 else copy.deepcopy(base)
+                    n["name"] = "sat_cam%d%s" % (i, suffix)
+                    n["Node"] = remote
+                    if i > 1:
+                        out.append(n)
+        elif node.get("type") == "STORAGE2" and node.get("Sources"):
+            first = node["Sources"][0]
+            node["Sources"] = [dict(copy.deepcopy(first), Node="sat_cam%d" % i)
+                               for i in range(1, len(cameras) + 1)]
+    cfg["nodes"] = out
     return cfg
 
 

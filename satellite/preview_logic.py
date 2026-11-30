@@ -93,3 +93,34 @@ def stream_status(running: Optional[bool], fps: float, frame_age_s: Optional[flo
     """The 'frames arriving' signal for the status line."""
     arriving = frame_age_s is not None and frame_age_s <= NO_FRAMES_S
     return {"running": running, "fps": fps, "age_s": frame_age_s, "arriving": arriving}
+
+
+MULTI_NO_FRAMES_S = 3.0     # with several cameras: one without frames this long is named in the status
+
+
+def camera_label(index: int, serial: str) -> str:
+    return "camera %d (sat%s)" % (index, serial)
+
+
+def camera_caption(index: int, serial: str, fps: float, error: Optional[str]) -> str:
+    """Caption under one picture: "camera 2 · sat4103513944 · 15.0 frames/s", or the reason (error text,
+    "waiting for ...", "no frames from ...") instead of the rate."""
+    head = "camera %d · sat%s" % (index, serial)
+    return "%s · %s" % (head, error if error else "%.1f frames/s" % fps)
+
+
+def streams_status(running: Optional[bool], cams: list) -> dict:
+    """The 'frames arriving' signal for all cameras. cams = [{"index", "serial", "fps", "age_s"}, ...] (one
+    per camera, from the preview workers). One camera: exactly stream_status. Several: "arriving" only when
+    every camera had a frame within MULTI_NO_FRAMES_S; "cameras" lists each one's label/fps/age/arriving
+    ("stalled_s" = None when it never had a frame) for the status text."""
+    if len(cams) == 1:
+        return stream_status(running, cams[0]["fps"], cams[0]["age_s"])
+    out = []
+    for c in cams:
+        age = c["age_s"]
+        out.append({"label": camera_label(c["index"], c["serial"]), "fps": c["fps"], "age_s": age,
+                    "arriving": age is not None and age <= MULTI_NO_FRAMES_S})
+    return {"running": running, "fps": min((c["fps"] for c in cams), default=0.0),
+            "age_s": max((c["age_s"] for c in cams if c["age_s"] is not None), default=None),
+            "arriving": bool(out) and all(c["arriving"] for c in out), "cameras": out}

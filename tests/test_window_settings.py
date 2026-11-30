@@ -54,6 +54,35 @@ class MigrationTests(unittest.TestCase):
             self.assertNotIn("network", json.loads(p.read_text()))
 
 
+class CameraListTests(unittest.TestCase):
+    def test_default_from_serial_key(self):
+        s = wl.normalize_settings({"serial": "777"})
+        self.assertEqual(s["cameras"], [{"serial": "777", "satellite_node": "thorcam1"}])
+        self.assertEqual(s["serial"], "777")
+        self.assertEqual(wl.normalize_settings({})["cameras"],
+                         [{"serial": wl.DEFAULTS["serial"], "satellite_node": "thorcam1"}])
+
+    def test_two_cameras_keep_order_and_first_serial_wins(self):
+        s = wl.normalize_settings({"serial": "old", "cameras": [
+            {"serial": 111, "satellite_node": "thorcam1"}, {"serial": "222"}]})
+        self.assertEqual(s["cameras"], [{"serial": "111", "satellite_node": "thorcam1"},
+                                        {"serial": "222", "satellite_node": "thorcam2"}])
+        self.assertEqual(s["serial"], "111")
+
+    def test_unusable_cameras_fall_back_to_serial(self):
+        for bad in ([], "x", [{"satellite_node": "thorcam1"}], [None]):
+            s = wl.normalize_settings({"serial": "9", "cameras": bad})
+            self.assertEqual(s["cameras"], [{"serial": "9", "satellite_node": "thorcam1"}], bad)
+
+    def test_load_settings_migrates_file_and_leaves_it_alone(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "w.json"
+            p.write_text(json.dumps({"serial": "5"}))
+            s, warn = wl.load_settings(p)
+            self.assertEqual(s["cameras"], [{"serial": "5", "satellite_node": "thorcam1"}])
+            self.assertEqual(json.loads(p.read_text()), {"serial": "5"})
+
+
 class ValidationTests(unittest.TestCase):
     def test_good_addresses(self):
         for a in ("192.168.50.10", "192.168.0.130", " 10.0.0.1 ", "satcam", "sat-cam.local", "a1.b2.example.org"):
@@ -171,6 +200,46 @@ class RestartPlanTests(unittest.TestCase):
         self.assertEqual((p["restart_receiver"], p["warn_not_started_here"]), (False, False))
 
 
+class SerialsTests(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(wl.parse_serials(" 4103305000,4103513944 ; 123456 "), ["4103305000", "4103513944", "123456"])
+        self.assertEqual(wl.parse_serials(""), [])
+
+    def test_good(self):
+        for t in ("4103305000", "4103305000, 4103513944", "123456,1234567890,111111111111,222222"):
+            self.assertIsNone(wl.validate_serials(t), t)
+
+    def test_bad(self):
+        for t, word in (("", "at least one"), (" , ", "at least one"), ("41033abc00", "digits"),
+                        ("4103305000, x", "digits"), ("12345", "6 to 12"), ("1234567890123", "6 to 12"),
+                        ("4103305000, 4103305000", "duplicate"),
+                        ("111111, 222222, 333333, 444444, 555555", "at most 4")):
+            err = wl.validate_serials(t)
+            self.assertIsNotNone(err, t)
+            self.assertIn(word, err)
+
+    def test_updates_only_when_changed(self):
+        cur = wl.normalize_settings({"serial": "4103305000"})
+        args = (cur, "cable", cur["satellite_address_cable"], "", cur["output_dir"])
+        self.assertEqual(wl.settings_updates(*args, serials=["4103305000"]), {})
+        self.assertEqual(wl.settings_updates(*args), {})
+        u = wl.settings_updates(*args, serials=["4103305000", "4103513944"])
+        self.assertEqual(u["cameras"], [{"serial": "4103305000", "satellite_node": "thorcam1"},
+                                        {"serial": "4103513944", "satellite_node": "thorcam2"}])
+        self.assertEqual(u["serial"], "4103305000")
+        u = wl.settings_updates(*args, serials=["4103513944"])
+        self.assertEqual((u["serial"], len(u["cameras"])), ("4103513944", 1))
+
+    def test_restart_plan_cameras_changed(self):
+        p = wl.restart_plan("1.2.3.4", "1.2.3.4", True, cameras_changed=True)
+        self.assertEqual(p, {"address_changed": False, "regenerate_config": True,
+                             "restart_receiver": True, "warn_not_started_here": False})
+        p = wl.restart_plan("1.2.3.4", "1.2.3.4", False, True, cameras_changed=True)
+        self.assertEqual((p["regenerate_config"], p["restart_receiver"], p["warn_not_started_here"]), (True, False, True))
+        p = wl.restart_plan("1.2.3.4", "1.2.3.4", False, False, cameras_changed=True)
+        self.assertEqual((p["restart_receiver"], p["warn_not_started_here"]), (False, False))
+
+
 class StatusNetworkTests(unittest.TestCase):
     def test_network_in_status_line(self):
         clock = {"ok": True, "reachable": True, "label": "router", "uncertainty_ms": 1.0, "age_s": 1}
@@ -273,6 +342,42 @@ class ControllerApplyTests(unittest.TestCase):
         self.assertEqual((stopped, supervised, ctrl.control.closed), ([1], ["192.168.50.99"], 1))
         self.assertIsNone(proc.proc)
         self.assertIsNone(ctrl.notice)
+
+    CAMS = [{"serial": "4103305000", "satellite_node": "thorcam1"},
+            {"serial": "4103513944", "satellite_node": "thorcam2"}]
+
+    def test_cameras_change_restarts_when_started_here(self):
+        sw, ctrl, svc = self.make()
+        stopped = []
+        proc = SimpleNamespace(alive=True, stop=lambda: stopped.append(1), proc="p", t_start=5.0, log_path="x")
+        ctrl.recv_svc.proc = proc
+        supervised = []
+        ctrl._supervise = lambda: supervised.append(len(wl.camera_list(ctrl.settings))) or {"error": None}
+        clock = ctrl.clock
+        ctrl.apply_settings({"cameras": self.CAMS, "serial": "4103305000"})
+        self.assertTrue(ctrl.restarting)
+        self.assertIs(ctrl.clock, clock)   # address unchanged: clock monitor kept
+        for _ in range(200):
+            ctrl._drain(0)
+            if not ctrl.restarting:
+                break
+            time.sleep(0.01)
+        self.assertEqual((stopped, supervised), ([1], [2]))
+        self.assertIsNone(ctrl.notice)
+
+    def test_cameras_change_warns_when_not_started_here(self):
+        sw, ctrl, svc = self.make()
+        ctrl.connected = True
+        ctrl.apply_settings({"cameras": self.CAMS, "serial": "4103305000"})
+        self.assertEqual(ctrl.notice, (wl.ORANGE, wl.RESTART_WARNING))
+        self.assertFalse(ctrl.restarting)
+
+    def test_same_cameras_do_nothing(self):
+        sw, ctrl, svc = self.make()
+        ctrl.connected = True
+        ctrl.apply_settings({"cameras": [{"serial": "4103305000", "satellite_node": "thorcam1"}]})
+        self.assertIsNone(ctrl.notice)
+        self.assertFalse(ctrl.restarting)
 
     def test_unchanged_address_does_nothing_and_settings_disabled_when_busy(self):
         sw, ctrl, svc = self.make()

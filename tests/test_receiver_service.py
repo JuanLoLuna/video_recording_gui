@@ -415,6 +415,163 @@ class SyncStopTests(unittest.TestCase):
             rs._http_get(url + "secret.txt", 5)
 
 
+class TwoCameraTests(unittest.TestCase):
+    """ONE recording with two cameras: the raw file holds image records of sat_cam1 and sat_cam2."""
+    N = 30
+    SERIALS = ("4103305000", "4103305001")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name) / "rec"
+        self.addCleanup(self.tmp.cleanup)
+        self.c = FakeControl()
+        self.c.nodes["sat_cam2"] = {"name": "sat_cam2", "Running": True}
+        self.staging = self.out / ".incomplete" / "satellite"
+        self.stem = "recording_20261124_103012_satellite"
+        self.raw = self.staging / (self.stem + ".20261124.1")
+        self.analog, self.ping, self.base, self.off = synth_clock_log(trailer=False)
+        self.nodes_seen = []
+
+    def runner(self, cmd, **kw):
+        self.nodes_seen.append(cmd[-1])
+        Path(cmd[3]).write_bytes(b"mp4:" + cmd[-1].encode())
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"frames_written": 3}), "")
+
+    def svc(self, runner=None, **kw):
+        t = [0.0]
+
+        def clock():
+            t[0] += 0.25
+            return t[0]
+        return rs.ReceiverService(
+            self.c, cameras=list(self.SERIALS), runner=runner or self.runner, sleep=lambda s: None, clock=clock,
+            disk_usage=lambda p: Usage(10**12 * 2, 10**12, 10**12), log=lambda m: None,
+            **{"verify_start_s": 0, **kw})
+
+    def frames(self, n2=None):
+        out = []
+        for node, shift in (("sat_cam1", 0), ("sat_cam2", 10_000_000)):
+            for i in range(self.N if node == "sat_cam1" or n2 is None else n2):
+                c = self.base + 100_000_000_000 + shift + i * 66_666_667
+                out.append((c, _record(node, int(c + self.off(c) + 3_000_000), int(c), w=1280, h=1024, fmt=12)))
+        return b"".join(r for _c, r in sorted(out))  # interleaved like a real recording
+
+    def run_stop(self, n2=None, **kw):
+        svc = self.svc(**kw)
+        res = svc.start(self.out, started_at=T0)
+        self.assertTrue(res["ok"], res)
+        self.raw.write_bytes(self.frames(n2))
+        (self.staging / (self.stem + ".20261124.1.json")).write_text("{}")
+        res = svc.stop(self.out, stable_s=0.5, poll_s=0.1)
+        self.assertTrue(res["ok"], res)
+        return res, json.loads((self.out / (self.stem + "_satellite_manifest.json")).read_text())
+
+    def test_start_names_and_warnings_per_camera(self):
+        self.c.nodes["sat_cam2"]["Running"] = False
+        res = self.svc().start(self.out, started_at=T0)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["stem"], self.stem)
+        self.assertTrue(self.staging.is_dir())
+        self.assertEqual([w for w in res["warnings"] if "not Running" in w],
+                         ["'sat_cam2' is not Running; storage will record nothing until it is"])
+        self.c.nodes["sat_cam2"]["Running"] = True
+        self.c.nodes["storage"]["Running"] = False
+        (self.staging / rs.STATE_FILE).unlink()
+        del self.c.nodes["sat_cam2"]
+        res = self.svc().start(self.out, started_at=T0)
+        self.assertIn("no node 'sat_cam2' found; storage will record nothing", res["warnings"])
+
+    def test_file_names_and_manifest_cameras_array(self):
+        res, m = self.run_stop()
+        want = {"mp4_sat%s" % s: "%s_sat%s-0000.mp4" % (self.stem, s) for s in self.SERIALS}
+        want.update({"stream_check_txt_sat%s" % s: "%s_sat%s_stream_check.txt" % (self.stem, s) for s in self.SERIALS})
+        want.update({"stream_check_json_sat%s" % s: "%s_sat%s_stream_check.json" % (self.stem, s) for s in self.SERIALS})
+        want.update({"sync_csv_sat%s" % s: "%s_sat%s_satellite_sync.csv" % (self.stem, s) for s in self.SERIALS})
+        want.update({"raw": self.stem + ".thalamus", "raw_json": self.stem + ".thalamus.json"})
+        self.assertEqual({k: Path(v["path"]).name for k, v in m["files"].items()}, want)
+        on_disk = sorted(p.name for p in self.out.iterdir() if not p.name.startswith(("receiver_service", ".incomplete")))
+        self.assertEqual(on_disk, sorted(list(want.values()) + [self.stem + "_satellite_manifest.json"]))
+        self.assertEqual(self.nodes_seen, ["sat_cam1", "sat_cam2"])
+        self.assertEqual([(c["serial"], c["node"], c["frames"], c["verdict"]) for c in m["cameras"]],
+                         [(self.SERIALS[0], "sat_cam1", 30, "ok"), (self.SERIALS[1], "sat_cam2", 30, "ok")])
+        for c, s in zip(m["cameras"], self.SERIALS):
+            self.assertAlmostEqual(c["fps"], 15.0, places=3)
+            self.assertTrue(c["mp4"]["ok"])
+            self.assertEqual(Path(c["mp4"]["path"]).name, "%s_sat%s-0000.mp4" % (self.stem, s))
+            self.assertEqual(Path(c["sync_csv"]).name, "%s_sat%s_satellite_sync.csv" % (self.stem, s))
+            self.assertEqual((Path(c["mp4"]["path"]).read_bytes()), b"mp4:" + c["node"].encode())
+        self.assertTrue(m["ok"])
+        self.assertEqual((m["frames"], m["stream_node"], m["camera_tag"]), (30, "sat_cam1", "satellite"))
+        self.assertEqual([c["serial"] for c in res["cameras"]], list(self.SERIALS))
+        self.assertEqual((res["frames"], res["cameras_ok"]), (30, True))
+        self.assertFalse((self.staging.exists() and any(self.staging.glob("*"))))
+
+    def test_one_fit_and_a_sync_csv_per_camera(self):
+        import csv
+        calls = []
+
+        def fetch(url, label, timeout):
+            calls.append(url)
+            return "laptop", self.analog, self.ping
+        res, m = self.run_stop(n2=20, clock_log_url="http://x:50061/", fetch_clock=fetch)
+        self.assertEqual(len(calls), 1)                      # one clock fit for both cameras
+        self.assertTrue(m["sync"]["synced"], m["sync"])
+        rows = {}
+        for c in m["cameras"]:
+            with open(c["sync_csv"], newline="") as f:
+                rows[c["serial"]] = list(csv.DictReader(f))
+        self.assertEqual([len(rows[s]) for s in self.SERIALS], [30, 20])
+        for s, shift in zip(self.SERIALS, (0, 10_000_000)):
+            c0 = self.base + 100_000_000_000 + shift
+            r = rows[s][0]
+            self.assertEqual(int(r["satellite_steady_ns"]), c0)
+            self.assertAlmostEqual(int(r["laptop_steady_ns"]) - c0, self.off(c0), delta=1e6)
+        self.assertAlmostEqual(m["sync"]["transfer_delay_min_ms"], 3.0, delta=1.0)
+        self.assertEqual(m["sync"]["csv"], Path(m["cameras"][0]["sync_csv"]).name)
+        self.assertEqual([c["frames"] for c in m["cameras"]], [30, 20])
+
+    def test_one_camera_failing_marks_only_that_camera(self):
+        def runner(cmd, **kw):
+            if cmd[-1] == "sat_cam2":
+                return fail_runner(cmd)
+            return self.runner(cmd)
+        res, m = self.run_stop(n2=20, runner=runner)
+        self.assertFalse(m["ok"])
+        self.assertTrue(m["cameras"][0]["mp4"]["ok"])
+        self.assertFalse(m["cameras"][1]["mp4"]["ok"])
+        self.assertIsNone(m["cameras"][1]["mp4"]["path"])
+        self.assertFalse(res["cameras_ok"])
+        self.assertTrue(any("mp4 conversion failed (sat%s)" % self.SERIALS[1] in w for w in m["warnings"]))
+        self.assertTrue((self.out / (self.stem + ".thalamus")).is_file())
+        self.assertNotIn("mp4_sat%s" % self.SERIALS[1], m["files"])
+
+    def test_missing_camera_frames_is_reported_per_camera(self):
+        res, m = self.run_stop(n2=0)
+        self.assertEqual(m["cameras"][1]["frames"], 0)
+        self.assertEqual(m["cameras"][1]["verdict"], "problems")
+        self.assertFalse(m["ok"])
+        self.assertEqual(m["cameras"][0]["verdict"], "ok")
+
+    def test_constructor_rules_and_cli(self):
+        with self.assertRaises(ValueError):
+            rs.ReceiverService(FakeControl(), cameras=["1", "1"])
+        with self.assertRaises(ValueError):
+            rs.ReceiverService(FakeControl(), cameras=["1", "4_1"])
+        a = rs.build_parser().parse_args(["--camera", "1", "--camera", "2", "stop"])
+        self.assertEqual(a.camera, ["1", "2"])
+        self.assertIsNone(rs.build_parser().parse_args(["stop"]).camera)
+        rc = rs.main(["--camera", "1", "--camera", "2", "--verify-start-s", "0", "start", "--output-dir",
+                      str(self.out)], control=self.c)
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.out / ".incomplete" / "satellite" / rs.STATE_FILE).is_file())
+
+    def test_single_camera_via_cameras_list_keeps_old_names(self):
+        svc = rs.ReceiverService(FakeControl(), cameras=["4103305000"])
+        self.assertEqual((svc.camera_tag, svc.camera_node, svc.stream_node), ("sat4103305000", "sat_cam1", "sat_cam1"))
+        svc = rs.ReceiverService(FakeControl())
+        self.assertEqual((svc.camera_tag, svc.camera_node), ("sat", "sat_cam1"))
+
+
 class HelperTests(unittest.TestCase):
     def test_replace_with_retry(self):
         with tempfile.TemporaryDirectory() as d:

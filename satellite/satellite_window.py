@@ -22,7 +22,11 @@ are saved in one atomic write to the file below (other keys are kept) and applie
 the next recording uses the new folder; a new satellite address is used by the clock-log fetch
 immediately, the receiver config is regenerated, and a receiver Thalamus started by this window is stopped
 and started again with it (in a worker; the window reconnects).  A receiver that was already running
-(not started here) keeps the old address; the window says so in orange.  Everything else below is
+(not started here) keeps the old address; the window says so in orange.  The same holds for the camera
+serials: "Camera serials (in order)" takes 1 to 4 serials (6 to 12 digits each, no duplicates, separated
+by commas); camera i is satellite node thorcam<i>.  A changed list saves "cameras" and "serial" (= the
+first) in the same atomic write and regenerates the receiver config and restarts the receiver exactly like
+a new address (orange warning when the receiver was not started here).  Everything else below is
 edited in the file only.  --screenshot-settings PATH opens the dialog, saves a picture of it and quits.
 
 Settings: satellite/configs/window.local.json (git-ignored; created with these defaults on first run).
@@ -37,7 +41,12 @@ Settings: satellite/configs/window.local.json (git-ignored; created with these d
   clock_label        clock-log label to use; "" = the only one, and if several are listed
                      "router" when present else the first (the label is shown in the status line)
   output_dir         folder that receives the finished recordings                        "C:/thalamus_recordings/satellite"
-  serial             satellite camera serial, used in file names (sat<serial>)           "4103305000"
+  serial             satellite camera serial, used in file names (sat<serial>); with "cameras" it is
+                     kept equal to the first camera's serial                                "4103305000"
+  cameras            list of {"serial": "...", "satellite_node": "thorcamN"}, one entry per camera, ONE
+                     recording with all of them (camera i = receiver nodes sat_cam<i> / sat_cam<i>_preview).
+                     Missing = one camera built from "serial" on thorcam1.  The picture and frames/s still
+                     show camera 1.
   expected_fps       frame rate the stream check compares against                        15
   receiver_address   gRPC address of the receiver Thalamus on this laptop                "localhost:50070"
   certs_dir          folder with ca.pem, thalamus.internal.pem, thalamus.internal-key.pem;
@@ -106,10 +115,9 @@ class Controller:
         self.last_camera_try = -1e9
         self.service_states: dict = {}
         self.make_services()
-        fps = float(settings.get("preview_max_fps", 1) or 0)
         self.settings_path = wl.SETTINGS_PATH
-        self.preview = pv.PreviewWorker(self.control, rs.CAMERA_NODE, fps,
-                                        enabled=bool(settings.get("preview_enabled", True))) if fps > 0 else None
+        self.previews: list = []     # one PreviewWorker per camera node (sat_cam1, sat_cam2, ...)
+        self._make_previews(start=False)
         self.last_receiver_poll = -1e9
         self.last_clock_poll = -1e9
         self.receiver_error = None
@@ -127,6 +135,27 @@ class Controller:
         self.restarting = False      # the receiver is being restarted for a new satellite address
         self.clock_gen = 0           # bumped when the clock-log address changes (old results are dropped)
 
+    def camera_nodes(self) -> list:
+        """Receiver nodes of the cameras, in order: sat_cam1, sat_cam2, ..."""
+        return [self.rs.camera_node_name(i) for i in range(1, len(wl.camera_list(self.settings)) + 1)]
+
+    @property
+    def preview(self):
+        """The first camera's worker (None when previews are disabled by preview_max_fps = 0)."""
+        return self.previews[0] if self.previews else None
+
+    def _make_previews(self, start: bool) -> None:
+        """(Re)create the workers for the current cameras; the old ones are stopped first."""
+        for w in self.previews:
+            w.stop()
+        fps = float(self.settings.get("preview_max_fps", 1) or 0)
+        on = bool(self.settings.get("preview_enabled", True))
+        self.previews = ([pv.PreviewWorker(self.control, n, fps, enabled=on) for n in self.camera_nodes()]
+                         if fps > 0 else [])
+        if start:
+            for w in self.previews:
+                w.start()
+
     def can_change_settings(self) -> bool:
         return self.busy is None and not self.recording and not self.restarting
 
@@ -139,6 +168,7 @@ class Controller:
         if not updates:
             return
         old_address = self.settings["satellite_address"]
+        old_cameras = wl.camera_list(self.settings)
         self.settings.update(updates)           # make_services' closures hold this same dict
         new_address = self.settings["satellite_address"]
         self.notice = None
@@ -146,19 +176,23 @@ class Controller:
             self.settings["satellite_address"] = new_address = self.settings[
                 "satellite_address_" + self.settings["network"]]
         running = self.connected or self.service_states.get("receiver", {}).get("state") in ("found", "started")
-        plan = wl.restart_plan(old_address, new_address, self.receiver_started_here(), running)
-        if not plan["address_changed"]:
+        plan = wl.restart_plan(old_address, new_address, self.receiver_started_here(), running,
+                               cameras_changed=wl.camera_list(self.settings) != old_cameras)
+        if not plan["regenerate_config"]:
             return
-        url = wl.clock_log_url(self.settings)
-        self.clock = wl.ClockMonitor(url, self.settings["clock_label"], network=self.settings.get("network", ""))
-        self.clock_gen += 1
-        self.clock_result = None
-        self.last_clock_poll = -1e9
-        if hasattr(self.service, "clock_log_url"):
-            self.service.clock_log_url = url
+        if wl.camera_list(self.settings) != old_cameras:
+            self._make_previews(start=True)     # new camera count/nodes: workers are cheap, threads daemon
+        if plan["address_changed"]:
+            url = wl.clock_log_url(self.settings)
+            self.clock = wl.ClockMonitor(url, self.settings["clock_label"], network=self.settings.get("network", ""))
+            self.clock_gen += 1
+            self.clock_result = None
+            self.last_clock_poll = -1e9
+            if hasattr(self.service, "clock_log_url"):
+                self.service.clock_log_url = url
         if plan["restart_receiver"]:
             self.restarting = True
-            self.step = "restarting receiver for the new satellite address…"
+            self.step = "restarting receiver for the new satellite address or cameras…"
             self._spawn("restart", self._restart_receiver)
         elif plan["warn_not_started_here"]:
             self.notice = (wl.ORANGE, wl.RESTART_WARNING)
@@ -186,15 +220,16 @@ class Controller:
         """Preview button: off unsubscribes the image stream completely; the choice is remembered."""
         if not self.preview:
             return
-        self.preview.set_enabled(on)
+        for w in self.previews:
+            w.set_enabled(on)
         self.settings["preview_enabled"] = bool(on)
         warn = wl.update_setting("preview_enabled", bool(on), self.settings_path)
         if warn:
             self.settings_warning = warn
 
     def start(self):
-        if self.preview:
-            self.preview.start()
+        for w in self.previews:
+            w.start()
 
     def make_services(self):
         s = self.settings
@@ -208,7 +243,8 @@ class Controller:
         def write_config():
             import json
             wp.write_json(config_out, wp.generate_receiver_config(
-                json.loads(template.read_text(encoding="utf-8")), s["satellite_address"]))
+                json.loads(template.read_text(encoding="utf-8")), s["satellite_address"],
+                cameras=wl.camera_list(s)))
 
         local = host in wp.LOCAL_HOSTS
         recv_proc = wp.ManagedProcess(
@@ -227,7 +263,9 @@ class Controller:
     def _default_service(self):
         s = self.settings
         return self.rs.ReceiverService(
-            self.control, expected_fps=float(s["expected_fps"]), camera_serial=str(s["serial"]),
+            self.control, expected_fps=float(s["expected_fps"]),
+            cameras=[{"serial": c["serial"], "node": self.rs.camera_node_name(i)}
+                     for i, c in enumerate(wl.camera_list(s), 1)],
             clock_log_url=wl.clock_log_url(s), clock_label=s["clock_label"] or None,
             log=lambda m: None)
 
@@ -349,8 +387,8 @@ class Controller:
                 self.growth.reset()
                 self.rec_file = None
         try:
-            cam = c.get_node(self.rs.CAMERA_NODE) if self.connected else None
-            self.camera_on = None if cam is None else bool(cam.get("Running"))
+            cams = [c.get_node(n) for n in self.camera_nodes()] if self.connected else [None]
+            self.camera_on = None if any(cam is None for cam in cams) else all(bool(cam.get("Running")) for cam in cams)
         except Exception:
             self.camera_on = None
 
@@ -369,13 +407,19 @@ class Controller:
                 if not self.control.connected:
                     self.step = "connecting to receiver…"
                     self.control.connect()   # bounded by its own 15 s timeout; raises ServiceError
-                cam = self.control.get_node(self.rs.CAMERA_NODE)
-                if cam is None:
-                    err = "Thalamus has no node %r" % self.rs.CAMERA_NODE
-                elif not cam.get("Running") and now - self.last_camera_try >= 30.0:
+                off = []
+                for name in self.camera_nodes():
+                    cam = self.control.get_node(name)
+                    if cam is None:
+                        err = "Thalamus has no node %r" % name
+                        break
+                    if not cam.get("Running"):
+                        off.append(name)
+                if err is None and off and now - self.last_camera_try >= 30.0:
                     self.last_camera_try = now
                     self.step = "switching camera on…"
-                    self.control.set_node_property(self.rs.CAMERA_NODE, "Running", True)
+                    for name in off:
+                        self.control.set_node_property(name, "Running", True)
             except Exception as exc:
                 err = wl._short(exc, 200)
         return {"error": err}
@@ -397,9 +441,13 @@ class Controller:
         recording = self.recording or self.busy == "stopping"
         states = dict(self.service_states)
         service_errors = [st["text"] for st in states.values() if st["state"] == "error"]
-        snap = self.preview.snapshot() if self.preview else None
-        stream = (pl.stream_status(self.camera_on, snap["fps"], snap["frame_age_s"])
-                  if snap and snap["enabled"] else None)
+        previews = list(self.previews)
+        snaps = [w.snapshot() for w in previews]
+        cams = wl.camera_list(self.settings)
+        stream = (pl.streams_status(self.camera_on, [
+            {"index": i, "serial": cams[i - 1]["serial"] if i <= len(cams) else "?",
+             "fps": sn["fps"], "age_s": sn["frame_age_s"]} for i, sn in enumerate(snaps, 1)])
+            if snaps and all(sn["enabled"] for sn in snaps) else None)
         level, text = wl.decide_status({
             "busy": self.busy, "receiver_connected": self.connected, "recording": recording,
             "elapsed_s": (now - self.rec_t0) if self.rec_t0 is not None else 0,
@@ -414,13 +462,15 @@ class Controller:
                               (self.clock_result or {}).get("error")) if e]
         return {"level": level, "text": text, "detail": " | ".join(detail),
                 "button": "Stop recording" if recording else "Start recording",
-                "button_enabled": self.busy is None, "result": self.result_line, "preview": snap,
+                "button_enabled": self.busy is None, "result": self.result_line,
+                "previews": [{"index": i, "serial": cams[i - 1]["serial"] if i <= len(cams) else "?", "snap": sn}
+                             for i, sn in enumerate(snaps, 1)],
                 "settings_enabled": self.can_change_settings(), "notice": self.notice}
 
     def shutdown(self):
         """Stop only the children this window started (receiver Thalamus, clock server)."""
-        if self.preview:
-            self.preview.stop()
+        for w in self.previews:
+            w.stop()
         try:
             self.control.close()
         except Exception:
@@ -447,7 +497,7 @@ def _qt_widgets(*names):
 
 def build_settings_dialog(settings: dict, parent=None):
     """The Settings dialog (Qt only; all checks are in window_logic). dialog.values() -> dict with
-    network, address_cable, address_router, output_dir."""
+    network, address_cable, address_router, output_dir, serials (list)."""
     (QDialog, QVBoxLayout, QHBoxLayout, QRadioButton, QLineEdit, QPushButton, QLabel, QGroupBox,
      QDialogButtonBox, QFileDialog) = _qt_widgets(
         "QDialog", "QVBoxLayout", "QHBoxLayout", "QRadioButton", "QLineEdit", "QPushButton", "QLabel",
@@ -486,6 +536,19 @@ def build_settings_dialog(settings: dict, parent=None):
             fl.addWidget(self.folder, 1)
             fl.addWidget(browse)
             lay.addWidget(box2)
+            box3 = QGroupBox("Cameras")
+            cl = QVBoxLayout(box3)
+            row3 = QHBoxLayout()
+            row3.addWidget(QLabel("Camera serials (in order)"))
+            self.serials = QLineEdit(", ".join(c["serial"] for c in wl.camera_list(settings)))
+            self.serials.setPlaceholderText("e.g. 4103305000, 4103513944")
+            self.serials.textChanged.connect(self.check)
+            row3.addWidget(self.serials, 1)
+            cl.addLayout(row3)
+            hint = QLabel("camera 1 = satellite node thorcam1, camera 2 = thorcam2, ...")
+            hint.setStyleSheet("color: #777;")
+            cl.addWidget(hint)
+            lay.addWidget(box3)
             self.error = QLabel("")
             self.error.setWordWrap(True)
             self.error.setStyleSheet("color: #d32f2f;")
@@ -501,7 +564,8 @@ def build_settings_dialog(settings: dict, parent=None):
 
         def values(self) -> dict:
             return {"network": self.network(), "address_cable": self.addr["cable"].text().strip(),
-                    "address_router": self.addr["router"].text().strip(), "output_dir": self.folder.text().strip()}
+                    "address_router": self.addr["router"].text().strip(), "output_dir": self.folder.text().strip(),
+                    "serials": wl.parse_serials(self.serials.text())}
 
         def problems(self, create=False) -> list:
             out = []
@@ -514,6 +578,9 @@ def build_settings_dialog(settings: dict, parent=None):
             err = wl.validate_output_dir(self.folder.text(), create=create)
             if err:
                 out.append("Recordings folder: %s" % err)
+            err = wl.validate_serials(self.serials.text())
+            if err:
+                out.append("Camera serials: %s" % err)
             return out
 
         def check(self, *_):
@@ -558,18 +625,17 @@ def build_window(ctrl: Controller, settings_path: Path):
             self.detail.setStyleSheet("color: #777;")
             self.result = QLabel("")
             self.result.setWordWrap(True)
-            self.preview = QLabel("preview off")
-            self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.preview.setFixedSize(640, 400)
-            self.preview.setStyleSheet("background: #bdbdbd; color: #555; font-size: 18px;")
-            self.caption = QLabel("")
-            self.caption.setStyleSheet("color: #777;")
-            self.shown_seq = -1
+            self.boxes: list = []                 # [{"pic": QLabel, "cap": QLabel, "seq": key}] per camera
+            self.pics = QHBoxLayout()             # pictures side by side
+            self.pics.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            self.pics_holder = QWidget()
+            self.pics_holder.setLayout(self.pics)
+            self.pics.setContentsMargins(0, 0, 0, 0)
             self.button = QPushButton()
             self.button.setMinimumHeight(40)
             self.button.clicked.connect(ctrl.toggle)
             self.preview_btn = QPushButton()
-            self.preview_btn.setEnabled(ctrl.preview is not None)
+            self.preview_btn.setEnabled(bool(ctrl.previews))
             self.preview_btn.clicked.connect(self.toggle_preview)
             self.settings_btn = QPushButton("Settings…")
             self.settings_btn.clicked.connect(self.open_settings)
@@ -579,7 +645,7 @@ def build_window(ctrl: Controller, settings_path: Path):
             row.addWidget(self.button, 1)
             row.addWidget(self.preview_btn)
             row.addWidget(self.settings_btn)
-            for w in (self.status, self.detail, self.notice, row, self.result, self.preview, self.caption):
+            for w in (self.status, self.detail, self.notice, row, self.result, self.pics_holder):
                 lay.addLayout(w) if isinstance(w, QHBoxLayout) else lay.addWidget(w)
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.refresh)
@@ -593,7 +659,7 @@ def build_window(ctrl: Controller, settings_path: Path):
             except Exception as exc:  # the window must never crash
                 v = {"level": wl.RED, "text": "internal error: %s" % wl._short(exc), "detail": "",
                      "button": self.button.text() or "Start recording", "button_enabled": True, "result": None,
-                     "preview": None, "settings_enabled": False, "notice": None}
+                     "previews": [], "settings_enabled": False, "notice": None}
             self.status.setText('<span style="color:%s">●</span> %s' % (COLORS[v["level"]], v["text"]))
             self.detail.setText(v["detail"])
             self.detail.setVisible(bool(v["detail"]))
@@ -609,7 +675,7 @@ def build_window(ctrl: Controller, settings_path: Path):
                 lvl, txt = v["result"]
                 self.result.setText(txt)
                 self.result.setStyleSheet("color: %s;" % COLORS[lvl])
-            self.show_preview(v.get("preview"))
+            self.show_previews(v.get("previews") or [])
             self.maybe_close()
 
         def open_settings(self):
@@ -620,33 +686,70 @@ def build_window(ctrl: Controller, settings_path: Path):
                 save_and_apply(ctrl, dlg.values())
 
         def toggle_preview(self):
-            if ctrl.preview:
-                ctrl.set_preview(not ctrl.preview.enabled)
-                self.shown_seq = -1
+            if ctrl.previews:
+                ctrl.set_preview(not ctrl.previews[0].enabled)
+                for b in self.boxes:
+                    b["seq"] = None
                 self.refresh()
 
-        def show_preview(self, snap):
-            on = bool(snap and snap["enabled"])
+        def _fit_boxes(self, n):
+            """One (picture, caption) box per camera: 1 camera 640x400, several ~480x384 side by side."""
+            while len(self.boxes) > n:
+                b = self.boxes.pop()
+                self.pics.removeWidget(b["col"])
+                b["col"].deleteLater()
+            while len(self.boxes) < n:
+                col = QWidget()
+                cl = QVBoxLayout(col)
+                cl.setContentsMargins(0, 0, 0, 0)
+                pic = QLabel("preview off")
+                pic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                pic.setWordWrap(True)
+                pic.setStyleSheet("background: #bdbdbd; color: #555; font-size: 18px;")
+                cap = QLabel("")
+                cap.setStyleSheet("color: #777;")
+                cap.setWordWrap(True)
+                cl.addWidget(pic)
+                cl.addWidget(cap)
+                self.pics.addWidget(col)
+                self.boxes.append({"col": col, "pic": pic, "cap": cap, "seq": None})
+            size = (640, 400) if n <= 1 else (480, 384)
+            for b in self.boxes:
+                if b["pic"].size().width() != size[0] or b["pic"].size().height() != size[1]:
+                    b["pic"].setFixedSize(*size)
+                    b["seq"] = None
+                b["cap"].setFixedWidth(size[0])
+
+        def show_previews(self, items):
+            on = bool(items) and all(it["snap"]["enabled"] for it in items)
             self.preview_btn.setText("Preview: on" if on else "Preview: off")
-            if snap is None or not on:
-                self.caption.setText("")
-                self.shown_seq = -1
-                self.preview.setPixmap(QPixmap())
-                self.preview.setText("preview off")
+            self._fit_boxes(len(items))
+            for b, it in zip(self.boxes, items):
+                self.show_preview(b, it["index"], it["serial"], it["snap"])
+
+        def show_preview(self, box, index, serial, snap):
+            pic, cap = box["pic"], box["cap"]
+            if not snap["enabled"]:
+                cap.setText("")
+                box["seq"] = None
+                pic.setPixmap(QPixmap())
+                pic.setText("preview off")
                 return
             age = snap["picture_age_s"]
-            self.caption.setText(pl.picture_caption(age, snap["error"]))
+            cap.setText(pl.camera_caption(index, serial, snap["fps"], snap["error"]))
             if snap["picture"] is None:
-                self.preview.setText(self.caption.text())
+                pic.setPixmap(QPixmap())
+                pic.setText(snap["error"] or pl.picture_caption(age, snap["error"]))
+                box["seq"] = None
                 return
             stale = pl.picture_state(age) == "stale"
             key = (snap["picture_seq"], stale)
-            if key == self.shown_seq:
+            if key == box["seq"]:
                 return
-            self.shown_seq = key
+            box["seq"] = key
             w, h, stride, data = snap["picture"]
             img = QImage(data, w, h, stride, QImage.Format.Format_Grayscale8).copy()
-            pm = QPixmap.fromImage(img).scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            pm = QPixmap.fromImage(img).scaled(pic.size(), Qt.AspectRatioMode.KeepAspectRatio,
                                                Qt.TransformationMode.SmoothTransformation)
             if stale:  # grey it out
                 faded = QPixmap(pm.size())
@@ -656,7 +759,7 @@ def build_window(ctrl: Controller, settings_path: Path):
                 p.drawPixmap(0, 0, pm)
                 p.end()
                 pm = faded
-            self.preview.setPixmap(pm)
+            pic.setPixmap(pm)
 
         def maybe_close(self):
             if ctrl.close_after_stop and ctrl.busy is None and not ctrl.recording:
@@ -690,7 +793,7 @@ def build_window(ctrl: Controller, settings_path: Path):
 def save_and_apply(ctrl: Controller, values: dict) -> dict:
     """Save the changed keys in one atomic write, then apply them live. Returns the changed keys."""
     updates = wl.settings_updates(ctrl.settings, values["network"], values["address_cable"],
-                                  values["address_router"], values["output_dir"])
+                                  values["address_router"], values["output_dir"], values.get("serials"))
     if updates:
         warn = wl.update_settings(updates, ctrl.settings_path)
         if warn:

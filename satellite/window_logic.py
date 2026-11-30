@@ -93,7 +93,25 @@ def normalize_settings(data: dict) -> dict:
         elif merged.get("network") not in NETWORKS:
             merged["network"] = DEFAULTS["network"]
     merged["satellite_address"] = merged["satellite_address_" + merged["network"]]
+    merged["cameras"] = camera_list(merged)
+    merged["serial"] = merged["cameras"][0]["serial"]   # old code paths read the first camera's serial
     return merged
+
+
+def camera_list(settings: dict) -> list[dict]:
+    """The cameras to record, in order: [{"serial": str, "satellite_node": "thorcamN"}, ...].
+    Uses settings["cameras"] when it holds at least one usable entry (a missing satellite_node becomes
+    thorcam<position>); otherwise ONE camera from the old "serial" key on "thorcam1"."""
+    out = []
+    raw = settings.get("cameras")
+    if isinstance(raw, list):
+        for i, c in enumerate(raw, 1):
+            if isinstance(c, dict) and str(c.get("serial") or "").strip():
+                node = str(c.get("satellite_node") or "").strip() or "thorcam%d" % i
+                out.append({"serial": str(c["serial"]).strip(), "satellite_node": node})
+    if not out:
+        out = [{"serial": str(settings.get("serial") or DEFAULTS["serial"]), "satellite_node": "thorcam1"}]
+    return out
 
 
 def save_settings(settings: dict, path: Path | str = SETTINGS_PATH) -> None:
@@ -177,10 +195,43 @@ def validate_output_dir(text: str, create: bool = False) -> Optional[str]:
     return None
 
 
+MAX_CAMERAS = 4
+
+
+def parse_serials(text: str) -> list[str]:
+    """Serials typed in the Settings dialog: separated by commas, semicolons or white space; empty pieces dropped."""
+    return [t for t in re.split(r"[,;\s]+", text or "") if t]
+
+
+def validate_serials(text: str) -> Optional[str]:
+    """None when the camera serials are usable, else a short message: 1 to 4 serials, each 6 to 12 digits,
+    no duplicates."""
+    serials = parse_serials(text)
+    if not serials:
+        return "enter at least one serial"
+    if len(serials) > MAX_CAMERAS:
+        return "at most %d cameras (got %d)" % (MAX_CAMERAS, len(serials))
+    for s in serials:
+        if not (s.isascii() and s.isdigit()):
+            return "%r is not a serial (digits only)" % s
+        if not 6 <= len(s) <= 12:
+            return "%r: a serial has 6 to 12 digits" % s
+    dup = sorted({s for s in serials if serials.count(s) > 1})
+    if dup:
+        return "duplicate serial %s" % ", ".join(dup)
+    return None
+
+
+def cameras_from_serials(serials: list[str]) -> list[dict]:
+    return [{"serial": s, "satellite_node": "thorcam%d" % i} for i, s in enumerate(serials, 1)]
+
+
 def settings_updates(current: dict, network: str, address_cable: str, address_router: str,
-                     output_dir: str) -> dict:
+                     output_dir: str, serials: Optional[list] = None) -> dict:
     """Keys of the Settings dialog that differ from `current` (normalised settings), ready for
-    update_settings. When any connection key changes, all four are included (satellite_address derived)."""
+    update_settings. When any connection key changes, all four are included (satellite_address derived).
+    `serials` (validated list) gives "cameras" (thorcam<i> nodes) and "serial" (= the first), only when the
+    cameras differ from camera_list(current)."""
     if network not in NETWORKS:
         raise ValueError("unknown network %r" % network)
     cable, router, folder = address_cable.strip(), address_router.strip(), output_dir.strip()
@@ -191,23 +242,29 @@ def settings_updates(current: dict, network: str, address_cable: str, address_ro
         out.update(new)
     if folder != current.get("output_dir"):
         out["output_dir"] = folder
+    if serials is not None:
+        cams = cameras_from_serials(list(serials))
+        if cams != camera_list(current):
+            out["cameras"] = cams
+            out["serial"] = cams[0]["serial"]
     return out
 
 
 def restart_plan(old_address: str, new_address: str, receiver_started_here: bool,
-                 receiver_running: bool = True) -> dict:
-    """What a change of satellite address needs.  Keys:
-    address_changed; regenerate_config (rewrite the receiver config with the new address, always when it
+                 receiver_running: bool = True, cameras_changed: bool = False) -> dict:
+    """What a change of satellite address or of the camera list needs.  Keys:
+    address_changed; regenerate_config (rewrite the receiver config, always when the address or the cameras
     changed); restart_receiver (receiver Thalamus was started by this window: stop it, start it with the new
     config, reconnect); warn_not_started_here (a receiver is running but was not started by this window: it
     keeps the old address until the user restarts it)."""
-    changed = old_address != new_address
-    return {"address_changed": changed, "regenerate_config": changed,
+    addr = old_address != new_address
+    changed = addr or cameras_changed
+    return {"address_changed": addr, "regenerate_config": changed,
             "restart_receiver": changed and receiver_started_here,
             "warn_not_started_here": changed and not receiver_started_here and receiver_running}
 
 
-RESTART_WARNING = "receiver Thalamus was not started by this window: restart it to use the new satellite address"
+RESTART_WARNING = "receiver Thalamus was not started by this window: restart it to use the new satellite address or cameras"
 
 
 def clock_log_url(settings: dict) -> str:
@@ -425,7 +482,18 @@ def decide_status(s: dict) -> tuple[str, str]:
 
     st = s.get("stream")
     if s.get("receiver_connected") and st is not None:      # frames really arriving (preview worker)
-        if st["arriving"]:
+        if st.get("cameras"):                                # several cameras: name each one that stalls
+            if st["arriving"]:
+                parts.append("frames %s/s" % "/".join("%.0f" % c["fps"] for c in st["cameras"]))
+            else:
+                worse(ORANGE)
+                for c in st["cameras"]:
+                    if not c["arriving"]:
+                        what = ("no frames for %d s" % round(c["age_s"])) if c["age_s"] is not None else "no frames"
+                        if not st.get("running"):
+                            what += " (camera off)"
+                        parts.append("%s: %s" % (c["label"], what))
+        elif st["arriving"]:
             parts.append("frames %.0f/s" % st["fps"])
         else:
             worse(ORANGE)
@@ -479,21 +547,48 @@ def stop_result_line(result: dict, read_json: Callable[[str], dict] = read_json_
         except Exception as exc:
             sync = {"synced": False, "reason": "manifest unreadable (%s)" % _short(exc, 60)}
     level = GREEN
-    parts = ["%s frames" % result["frames"] if result.get("frames") is not None else "frames unknown"]
+    cams = result.get("cameras") or []
+    if len(cams) > 1:
+        cam_parts, level = _camera_results(cams)
+        parts = [" · ".join(cam_parts)]
+    else:
+        parts = ["%s frames" % result["frames"] if result.get("frames") is not None else "frames unknown"]
     if sync.get("synced"):
         u = sync.get("uncertainty_ms")
         parts.append("synced ±%.1f ms" % u if u is not None else "synced")
     else:
         level = ORANGE
         parts.append("NOT synced: %s" % (sync.get("reason") or "no sync information"))
-    if result.get("mp4_ok") is False:
+    if len(cams) > 1:
+        pass   # mp4 and stream verdict are listed per camera above
+    elif result.get("mp4_ok") is False:
         level = ORANGE
         parts.append("mp4 failed: %s" % (result.get("mp4_error") or "unknown"))
-    if result.get("verdict") not in (None, "ok", "OK", "pass", "PASS"):
+    if len(cams) <= 1 and result.get("verdict") not in (None, "ok", "OK", "pass", "PASS"):
         level = ORANGE if level == GREEN else level
         parts.append("stream check: %s" % result["verdict"])
     parts.append(str(result.get("output_dir") or "?"))
     return level, "Saved: " + " · ".join(parts)
+
+
+def _camera_results(cams: list) -> tuple[list, str]:
+    """["cam1 952 frames 15.00 fps ok", "cam2 ... mp4 FAILED: x"], level; ok = stream verdict ok and mp4 ok."""
+    out, level = [], GREEN
+    for i, c in enumerate(cams, 1):
+        fps = c.get("fps")
+        txt = "cam%d %s frames %s" % (i, c["frames"] if c.get("frames") is not None else "?",
+                                      "%.2f fps" % fps if isinstance(fps, (int, float)) else "fps unknown")
+        verdict = c.get("verdict")
+        if verdict in (None, "ok", "OK", "pass", "PASS"):
+            txt += " ok" if verdict is not None else " (no verdict)"
+        else:
+            level = ORANGE
+            txt += " stream check: %s" % verdict
+        if c.get("mp4_ok") is False:
+            level = ORANGE
+            txt += " · mp4 FAILED: %s" % (c.get("mp4_error") or "unknown")
+        out.append(txt)
+    return out, level
 
 
 def start_result_line(result: dict) -> tuple[str, str]:

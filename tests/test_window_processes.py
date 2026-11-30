@@ -56,6 +56,35 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([n["Node"] for n in remotes], ["thorcam1_h264", "thorcam1"])
         self.assertIs(remotes[0]["Running"], False)
 
+    def test_explicit_single_camera_equals_default(self):
+        tpl = json.loads(REPO_TEMPLATE.read_text())
+        one = [{"serial": "4103305000", "satellite_node": "thorcam1"}]
+        self.assertEqual(wp.generate_receiver_config(tpl, "10.1.2.3", cameras=one),
+                         wp.generate_receiver_config(tpl, "10.1.2.3"))
+
+    def test_two_cameras(self):
+        tpl = json.loads(REPO_TEMPLATE.read_text())
+        before = json.dumps(tpl)
+        two = [{"serial": "A1", "satellite_node": "thorcam1"}, {"serial": "B2", "satellite_node": "thorcam2"}]
+        cfg = wp.generate_receiver_config(tpl, "10.1.2.3", cameras=two)
+        self.assertEqual(json.dumps(tpl), before)                 # template untouched
+        self.assertEqual([(n["name"], n.get("Node")) for n in cfg["nodes"] if n["type"] == "REMOTE"],
+                         [("sat_cam1", "thorcam1_h264"), ("sat_cam1_preview", "thorcam1"),
+                          ("sat_cam2", "thorcam2_h264"), ("sat_cam2_preview", "thorcam2")])
+        remotes = [n for n in cfg["nodes"] if n["type"] == "REMOTE"]
+        self.assertTrue(all(n["Address"] == "10.1.2.3:50050" and n["Running"] is False for n in remotes))
+        storage = [n for n in cfg["nodes"] if n["type"] == "STORAGE2"][0]
+        self.assertEqual([x["Node"] for x in storage["Sources"]], ["sat_cam1", "sat_cam2"])
+        flags = {k: v for k, v in tpl["nodes"][2]["Sources"][0].items() if k != "Node"}
+        for src in storage["Sources"]:
+            self.assertEqual({k: v for k, v in src.items() if k != "Node"}, flags)
+        self.assertEqual(cfg["nodes"][-1]["name"], "storage")
+
+    def test_camera_on_other_satellite_node(self):
+        tpl = json.loads(REPO_TEMPLATE.read_text())
+        cfg = wp.generate_receiver_config(tpl, "h", cameras=[{"serial": "B2", "satellite_node": "thorcam2"}])
+        self.assertEqual([n["Node"] for n in cfg["nodes"] if n["type"] == "REMOTE"], ["thorcam2_h264", "thorcam2"])
+
     def test_write_json_creates_folder(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "a" / "c.json"

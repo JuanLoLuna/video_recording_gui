@@ -4,6 +4,7 @@
 Run inside the laptop's Thalamus conda env, while satellite/launch_receiver.bat is running.
 
   python satellite/receiver_service.py start  --output-dir D [--serial 4103305000]
+  several cameras in ONE recording: --camera SERIAL1 --camera SERIAL2 (camera i = node sat_cam<i>)
   python satellite/receiver_service.py stop   [--output-dir D]
   python satellite/receiver_service.py status [--output-dir D]
   common options: --address localhost:50070  --certs satellite/certs
@@ -20,6 +21,12 @@ stream to mp4 (satellite/h264_to_mp4.py, needs `pip install av`), and only then 
   recording_YYYYMMDD_HHMMSS_sat<serial>_stream_check.txt / .json
   recording_YYYYMMDD_HHMMSS_sat<serial>_satellite_sync.csv        (one row per frame, clock mapping)
   recording_YYYYMMDD_HHMMSS_sat<serial>_satellite_manifest.json   (written last)
+
+With several cameras the stem is recording_YYYYMMDD_HHMMSS_satellite (raw .thalamus, .thalamus.json and
+_satellite_manifest.json), and each camera adds <stem>_sat<serial>-0000.mp4, <stem>_sat<serial>_stream_check.txt
+/ .json and <stem>_sat<serial>_satellite_sync.csv.  All cameras share ONE clock fit.  The manifest has a
+"cameras" array (serial, node, frames, fps, verdict, mp4, sync_csv ...) and "ok" (every camera converted and
+checked ok); top-level frames/fps/stream_check/mp4 stay camera 1's.
 
 Clock sync (plan step 3): with --clock-log-url, `stop` fetches the clock log that
 satellite/clock_logger.py serves on the satellite (<label>_analog.csv, <label>_ping.csv), fits the
@@ -92,6 +99,12 @@ SYNC_COLS = ["frame_index", "satellite_steady_ns", "laptop_steady_ns", "laptop_w
 STATE_FILE = "receiver_session.json"
 LAST_RESULT_FILE = "receiver_service_last.json"
 SCHEMA_VERSION = 1
+MULTI_TAG = "satellite"   # camera tag (stem and staging folder) of a recording with several cameras
+
+
+def camera_node_name(i: int) -> str:
+    """Receiver node (and node name inside the recording) of camera i, 1-based."""
+    return "sat_cam%d" % i
 
 
 class ServiceError(RuntimeError):
@@ -346,7 +359,7 @@ class ReceiverService:
     def __init__(self, control: ThalamusControlBase, *, storage_node: str = STORAGE_NODE,
                  camera_node: str = CAMERA_NODE, stream_node: str = STREAM_NODE,
                  expected_fps: float = DEFAULT_FPS, bytes_per_hour: int = DEFAULT_BYTES_PER_HOUR,
-                 camera_serial: str | None = None,
+                 camera_serial: str | None = None, cameras: Optional[list] = None,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[], datetime] = datetime.now,
@@ -359,13 +372,31 @@ class ReceiverService:
                  fetch_clock: Callable[..., Any] = fetch_clock_log):
         self.control = control
         self.storage_node = storage_node
-        self.camera_node = camera_node
-        self.stream_node = stream_node
         self.expected_fps = expected_fps
         self.bytes_per_hour = bytes_per_hour
-        self.camera_tag = "sat" + str(camera_serial) if camera_serial else "sat"
-        if not CAMERA_TAG_RE.match(self.camera_tag):
-            raise ValueError("camera serial %r cannot be used in a filename" % camera_serial)
+        # cameras: serials (str) or dicts {"serial", "node"}; camera i defaults to node sat_cam<i>.
+        # None = one camera (camera_serial, camera_node, stream_node), what every older caller used.
+        if cameras:
+            self.cameras = []
+            for i, c in enumerate(cameras, 1):
+                c = {"serial": c} if not isinstance(c, dict) else dict(c)
+                node = c.get("node") or camera_node_name(i)
+                self.cameras.append({"serial": str(c["serial"]) if c.get("serial") else None,
+                                     "node": node, "stream_node": node})
+        else:
+            self.cameras = [{"serial": str(camera_serial) if camera_serial else None,
+                             "node": camera_node, "stream_node": stream_node}]
+        for c in self.cameras:
+            c["tag"] = "sat" + c["serial"] if c["serial"] else "sat"
+            if not CAMERA_TAG_RE.match(c["tag"]):
+                raise ValueError("camera serial %r cannot be used in a filename" % c["serial"])
+        if len(self.cameras) > 1:
+            serials = [c["serial"] for c in self.cameras]
+            if None in serials or len(set(serials)) != len(serials):
+                raise ValueError("several cameras need a distinct serial each (got %s)" % serials)
+        self.camera_node = self.cameras[0]["node"]
+        self.stream_node = self.cameras[0]["stream_node"]
+        self.camera_tag = self.cameras[0]["tag"] if len(self.cameras) == 1 else MULTI_TAG
         self.sleep, self.clock, self.now = sleep, clock, now
         self.disk_usage, self.runner, self.log = disk_usage, runner, log
         # After Running=True, wait up to this long for STORAGE2's file to appear (0 = don't check).
@@ -426,12 +457,13 @@ class ReceiverService:
         if verdict.level != "safe":
             result["warnings"].append("disk: " + verdict.reason)
 
-        cam = self.control.get_node(self.camera_node)
-        if cam is None:
-            result["warnings"].append("no node %r found; storage will record nothing" % self.camera_node)
-        elif not cam.get("Running"):
-            result["warnings"].append("%r is not Running; storage will record nothing until it is"
-                                      % self.camera_node)
+        for camera in self.cameras:
+            cam = self.control.get_node(camera["node"])
+            if cam is None:
+                result["warnings"].append("no node %r found; storage will record nothing" % camera["node"])
+            elif not cam.get("Running"):
+                result["warnings"].append("%r is not Running; storage will record nothing until it is"
+                                          % camera["node"])
 
         paths = self.session_paths(output_dir, started_at)
         staging = paths.incomplete_dir
@@ -444,6 +476,7 @@ class ReceiverService:
             "schema": SCHEMA_VERSION, "phase": "recording",
             "output_dir": str(output_dir), "staging_dir": str(staging),
             "basename": paths.basename, "camera_tag": self.camera_tag, "stem": paths.stem,
+            "cameras": [dict(c) for c in self.cameras],
             "storage_node": self.storage_node, "stream_node": self.stream_node,
             "expected_fps": self.expected_fps, "bytes_per_hour": self.bytes_per_hour,
             "started_at": _iso(started_at), "warnings": result["warnings"],
@@ -558,34 +591,69 @@ class ReceiverService:
         state["stopped_at"] = _iso(stopped_at)
         write_json_atomic(state_file, state)
 
-        # (a) stream check, in staging
-        check = self._stream_check(raw, staging, state)
-        # (a2) clock mapping, in staging (never fails the stop)
-        sync = self._clock_sync(raw, staging, stem, state["stream_node"], result)
-        # (b) mp4, in staging
-        mp4_tmp = staging / (stem + "-0000.mp4.part")
-        mux = self._mux(raw, mp4_tmp, mux_timeout_s)
+        cams = [dict(c) for c in state.get("cameras") or [
+            {"serial": None, "node": state["stream_node"], "stream_node": state["stream_node"],
+             "tag": state["camera_tag"]}]]
+        multi = len(cams) > 1
+        for i, cam in enumerate(cams, 1):
+            cam["stem"] = "%s_%s" % (stem, cam["tag"]) if multi else stem
+            cam["check_dir"] = staging / ("check_%d" % i if multi else "check")
+            cam["suffix"] = "_" + cam["tag"] if multi else ""
+
+        # (a) stream check per camera, in staging
+        checks = [self._stream_check(raw, cam["check_dir"], cam["stream_node"], state["expected_fps"])
+                  for cam in cams]
+        # (a2) ONE clock mapping for the whole recording, a sync CSV per camera, in staging (never fails the stop)
+        sync = self._clock_sync(raw, staging, [(c["stem"], c["stream_node"]) for c in cams], result)
+        csv_tmps = sync.pop("csv_tmps", [None] * len(cams))
+        cam_delays = sync.pop("camera_delays_ms", [None] * len(cams))
+        # (b) mp4 per camera, in staging
+        muxes = []
+        for cam in cams:
+            mp4_tmp = staging / (cam["stem"] + "-0000.mp4.part")
+            muxes.append((mp4_tmp, self._mux(raw, mp4_tmp, mux_timeout_s, cam["stream_node"])))
         # (c)/(d) move into output_dir; final names only appear when complete
         files: dict = {}
         sidecar = find_sidecar(raw, stem)
-        if mux["ok"]:
-            dst = output_dir / (stem + "-0000.mp4")
-            replace_with_retry(mp4_tmp, dst)
-            files["mp4"] = self._file_info(dst)
-        else:
-            with contextlib.suppress(OSError):
-                mp4_tmp.unlink()
-        for key, src, name in (("stream_check_txt", check.get("txt"), stem + "_stream_check.txt"),
-                               ("stream_check_json", check.get("json"), stem + "_stream_check.json")):
-            if src and Path(src).is_file():
-                dst = output_dir / name
-                replace_with_retry(Path(src), dst)
-                files[key] = self._file_info(dst)
-        if sync.get("csv_tmp"):
-            dst = output_dir / (stem + "_satellite_sync.csv")
-            replace_with_retry(Path(sync.pop("csv_tmp")), dst)
-            files["sync_csv"] = self._file_info(dst)
-            sync["csv"] = dst.name
+        cam_entries = []
+        for i, cam in enumerate(cams):
+            check, (mp4_tmp, mux) = checks[i], muxes[i]
+            cfiles: dict = {}
+            if mux["ok"]:
+                dst = output_dir / (cam["stem"] + "-0000.mp4")
+                replace_with_retry(mp4_tmp, dst)
+                cfiles["mp4"] = self._file_info(dst)
+            else:
+                with contextlib.suppress(OSError):
+                    mp4_tmp.unlink()
+            for key, src, name in (("stream_check_txt", check.get("txt"), cam["stem"] + "_stream_check.txt"),
+                                   ("stream_check_json", check.get("json"), cam["stem"] + "_stream_check.json")):
+                if src and Path(src).is_file():
+                    dst = output_dir / name
+                    replace_with_retry(Path(src), dst)
+                    cfiles[key] = self._file_info(dst)
+            if csv_tmps[i]:
+                dst = output_dir / (cam["stem"] + "_satellite_sync.csv")
+                replace_with_retry(Path(csv_tmps[i]), dst)
+                cfiles["sync_csv"] = self._file_info(dst)
+                if i == 0:
+                    sync["csv"] = dst.name
+            for key, info in cfiles.items():
+                files[key + cam["suffix"]] = info
+            if not mux["ok"]:
+                result["warnings"].append("mp4 conversion failed%s; raw recording kept: %s" % (
+                    " (%s)" % cam["tag"] if multi else "", mux.get("error")))
+            cam_entries.append({
+                "serial": cam["serial"], "node": cam["node"], "stream_node": cam["stream_node"],
+                "tag": cam["tag"], "frames": check.get("frames"), "fps": check.get("fps"),
+                "verdict": check.get("verdict"),
+                "stream_check": {k: check.get(k) for k in ("verdict", "reasons", "dropped_frames", "error")},
+                "mp4": {"ok": mux["ok"], "error": mux.get("error"), "command": mux.get("command"),
+                        "conversion": mux.get("conversion"),
+                        "path": cfiles.get("mp4", {}).get("path")},
+                "sync_csv": cfiles.get("sync_csv", {}).get("path"),
+                "transfer_delay_min_ms": cam_delays[i],
+                "files": cfiles})
         raw_dst = output_dir / (stem + ".thalamus")
         replace_with_retry(raw, raw_dst)  # rename keeps the modification time
         files["raw"] = self._file_info(raw_dst)
@@ -596,8 +664,8 @@ class ReceiverService:
         else:
             result["warnings"].append("no .json sidecar found next to the recording")
 
-        if not mux["ok"]:
-            result["warnings"].append("mp4 conversion failed; raw recording kept: " + str(mux.get("error")))
+        check, (_t, mux) = checks[0], muxes[0]   # camera 1 fills the old top-level fields
+        cameras_ok = all(m["ok"] and c.get("verdict") == "ok" for c, (_t, m) in zip(checks, muxes))
         manifest = {
             "schema": SCHEMA_VERSION, "kind": "satellite_recording",
             "basename": state["basename"], "camera_tag": state["camera_tag"], "stem": stem,
@@ -608,6 +676,7 @@ class ReceiverService:
             "stream_check": {k: check.get(k) for k in ("verdict", "reasons", "dropped_frames", "error")},
             "mp4": {"ok": mux["ok"], "error": mux.get("error"), "command": mux.get("command"),
                     "conversion": mux.get("conversion")},
+            "ok": cameras_ok, "cameras": cam_entries,
             "sync": sync,
             "files": files, "versions": installed_versions(),
             "warnings": state.get("warnings", []) + result["warnings"],
@@ -616,23 +685,32 @@ class ReceiverService:
         write_json_atomic(manifest_path, manifest)
         with contextlib.suppress(OSError):
             state_file.unlink()
-        shutil.rmtree(staging / "check", ignore_errors=True)
+        for cam in cams:
+            shutil.rmtree(cam["check_dir"], ignore_errors=True)
         with contextlib.suppress(OSError):
             staging.rmdir()  # only succeeds when empty
         result.update({"manifest": str(manifest_path), "files": files, "frames": check.get("frames"),
                        "fps": check.get("fps"), "verdict": check.get("verdict"),
-                       "mp4_ok": mux["ok"], "mp4_error": mux.get("error")})
+                       "mp4_ok": mux["ok"], "mp4_error": mux.get("error"),
+                       "cameras_ok": cameras_ok,
+                       "cameras": [{k: e[k] for k in ("serial", "node", "frames", "fps", "verdict", "sync_csv")}
+                                   | {"mp4_ok": e["mp4"]["ok"], "mp4_error": e["mp4"]["error"],
+                                      "mp4": e["mp4"]["path"]} for e in cam_entries]})
 
-    def _clock_sync(self, raw: Path, staging: Path, stem: str, node: str, result: dict) -> dict:
-        """Map every frame's satellite steady time to the laptop clock. Returns the manifest's
-        `sync` block (plus csv_tmp, the staged CSV). Any failure is recorded in the block."""
+    def _clock_sync(self, raw: Path, staging: Path, targets: list, result: dict) -> dict:
+        """Map every frame's satellite steady time to the laptop clock with ONE fit for the whole recording
+        (all cameras share the satellite's clock). targets: [(file stem, node)] per camera; the sync CSV of
+        each is staged as <stem>_satellite_sync.csv. Returns the manifest's `sync` block plus csv_tmps (staged
+        CSV per target, None when none) and camera_delays_ms. Any failure is recorded in the block."""
         sync: dict = {"synced": False, "method": FALLBACK_METHOD, "clock_log_url": self.clock_log_url,
                       "warnings": []}
         try:
-            frames = read_frames(raw, node)
+            all_frames = [read_frames(raw, node) for _stem, node in targets]
         except Exception as exc:
             sync["reason"] = "could not read frames: %s: %s" % (type(exc).__name__, exc)
             return sync
+        frames = all_frames[0] if len(all_frames) == 1 else sorted(
+            (f for fr in all_frames for f in fr), key=lambda f: f[1] or 0)
         stamped = [r for _t, r in frames if r]
         fit = None
         if not self.clock_log_url:
@@ -660,27 +738,33 @@ class ReceiverService:
                 result["warnings"].append("clock sync: " + sync["reason"])
                 return sync
             fit["warnings"] = sync["warnings"]
-        mapped = clock_logger.map_client_to_server(fit, [r for _t, r in frames if r])
-        it = iter(mapped)
         wall_off = fit["wall_minus_steady_median_ns"]
-        csv_path = staging / (stem + "_satellite_sync.csv")
-        delays = []
-        with open(csv_path, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(SYNC_COLS)
-            for i, (t, rem) in enumerate(frames):
-                if not rem:
-                    w.writerow([i, "", "", "", t])
-                    continue
-                m = next(it)
-                delays.append(t - m)
-                w.writerow([i, rem, m, "" if wall_off is None else m + int(round(wall_off)), t])
+        csv_tmps, delays, per_cam = [], [], []
+        for (cstem, _node), cframes in zip(targets, all_frames):
+            mapped = clock_logger.map_client_to_server(fit, [r for _t, r in cframes if r])
+            it = iter(mapped)
+            csv_path = staging / (cstem + "_satellite_sync.csv")
+            cdelays = []
+            with open(csv_path, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(SYNC_COLS)
+                for i, (t, rem) in enumerate(cframes):
+                    if not rem:
+                        w.writerow([i, "", "", "", t])
+                        continue
+                    m = next(it)
+                    cdelays.append(t - m)
+                    w.writerow([i, rem, m, "" if wall_off is None else m + int(round(wall_off)), t])
+            csv_tmps.append(str(csv_path))
+            delays += cdelays
+            per_cam.append(min(cdelays) / 1e6 if cdelays else None)
         sync.update({"method": fit["method"], "drift_ppm": fit["drift_ppm"],
                      "offset_at_start_ns": clock_logger.map_client_to_server(fit, [min(stamped)])[0] - min(stamped),
                      "uncertainty_ms": fit["uncertainty_ms"], "samples": fit["n_samples"],
                      "rows_used": fit["n_rows"], "span_s": fit["span_s"],
                      "clock_instance_ids": list(fit["instance_ids"]),
-                     "wall_minus_steady_median_ns": wall_off, "csv_tmp": str(csv_path)})
+                     "wall_minus_steady_median_ns": wall_off})
+        sync["csv_tmps"], sync["camera_delays_ms"] = csv_tmps, per_cam
         if delays:
             tmin = min(delays) / 1e6
             sync["transfer_delay_min_ms"] = tmin
@@ -704,13 +788,12 @@ class ReceiverService:
     def _file_info(p: Path) -> dict:
         return {"path": str(p), "size_bytes": p.stat().st_size}
 
-    def _stream_check(self, raw: Path, staging: Path, state: dict) -> dict:
-        outdir = staging / "check"
+    def _stream_check(self, raw: Path, outdir: Path, node: str, expected_fps: float) -> dict:
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rc = stream_check.main([str(raw), "--node", state["stream_node"],
-                                        "--expected-fps", str(state["expected_fps"]),
+                rc = stream_check.main([str(raw), "--node", node,
+                                        "--expected-fps", str(expected_fps),
                                         "--out", str(outdir)])
             rep = json.loads((outdir / "report.json").read_text(encoding="utf-8"))
         except Exception as exc:
@@ -729,12 +812,12 @@ class ReceiverService:
                 "fps": fps, "dropped_frames": dropped,
                 "txt": str(outdir / "report.txt"), "json": str(outdir / "report.json")}
 
-    def _mux(self, raw: Path, out_mp4: Path, timeout_s: float) -> dict:
+    def _mux(self, raw: Path, out_mp4: Path, timeout_s: float, node: Optional[str] = None) -> dict:
         """H264 to mp4 with satellite/h264_to_mp4.py, in a child process of the same interpreter,
         so a crash inside PyAV (native code) or a corrupt recording cannot take the service down.
-        The node is the REMOTE node's name inside the recording (self.stream_node)."""
+        The node is the REMOTE node's name inside the recording (default: camera 1's stream node)."""
         cmd = [sys.executable, str(Path(__file__).resolve().with_name("h264_to_mp4.py")),
-               str(raw), str(out_mp4), "--node", self.stream_node]
+               str(raw), str(out_mp4), "--node", node or self.stream_node]
         info: dict = {"ok": False, "command": cmd}
         try:
             proc = self.runner(cmd, capture_output=True, text=True, timeout=timeout_s)
@@ -774,6 +857,12 @@ class ReceiverService:
                 "running": bool(storage.get("Running")), "output_file": storage.get("Output File")}
             result["camera"] = None if cam is None else {
                 k: cam.get(k) for k in ("Running", "Connected", "Status", "Bytes Per Second") if k in cam}
+            if len(self.cameras) > 1:
+                result["cameras"] = []
+                for c in self.cameras:
+                    n = self.control.get_node(c["node"])
+                    result["cameras"].append({"serial": c["serial"], "node": c["node"], "running":
+                                              None if n is None else bool(n.get("Running"))})
             try:
                 sf, state = self.locate_state(out)
                 result["session"] = {k: state.get(k) for k in ("stem", "started_at", "phase", "staging_dir")}
@@ -800,6 +889,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--address", default=DEFAULT_ADDRESS, help="receiver Thalamus gRPC address")
     ap.add_argument("--certs", default=str(DEFAULT_CERTS), help="folder with ca.pem, thalamus.internal.pem, thalamus.internal-key.pem")
     ap.add_argument("--serial", help="satellite camera serial, used in the file tag (sat<serial>)")
+    ap.add_argument("--camera", action="append", metavar="SERIAL",
+                    help="camera serial; repeat for several cameras (camera i = receiver node sat_cam<i>, "
+                    "files <stem>_sat<serial>-0000.mp4 ...). Default: the single camera of --serial")
     ap.add_argument("--expected-fps", type=float, default=DEFAULT_FPS)
     ap.add_argument("--bytes-per-hour", type=float, default=DEFAULT_BYTES_PER_HOUR)
     ap.add_argument("--verify-start-s", type=float, default=10.0,
@@ -821,11 +913,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None, control: Optional[ThalamusControlBase] = None) -> int:
-    a = build_parser().parse_args(argv)
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    if a.camera and a.serial:
+        ap.error("use --camera (repeatable) or --serial, not both")
     real = control is None
     control = control or ThalamusControl(a.address, a.certs)
     svc = ReceiverService(control, expected_fps=a.expected_fps,
                           bytes_per_hour=int(a.bytes_per_hour), camera_serial=a.serial,
+                          cameras=a.camera,
                           verify_start_s=a.verify_start_s, clock_log_url=a.clock_log_url,
                           clock_label=a.clock_label, clock_timeout_s=a.clock_timeout)
     if a.command == "start":

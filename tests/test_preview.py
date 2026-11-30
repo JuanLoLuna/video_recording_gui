@@ -354,5 +354,32 @@ class StreamWorkerTests(unittest.TestCase):
         self.assertGreaterEqual(len(requests), 2)
 
 
+class MultiCameraTests(unittest.TestCase):
+    def cams(self, a1, a2, f1=15.0, f2=15.0):
+        return [{"index": 1, "serial": "4103305000", "fps": f1, "age_s": a1},
+                {"index": 2, "serial": "4103513944", "fps": f2, "age_s": a2}]
+
+    def test_one_camera_same_as_stream_status(self):
+        c = [{"index": 1, "serial": "1", "fps": 15.0, "age_s": 0.2}]
+        self.assertEqual(pl.streams_status(True, c), pl.stream_status(True, 15.0, 0.2))
+
+    def test_two_cameras_arriving(self):
+        st = pl.streams_status(True, self.cams(0.1, 0.4))
+        self.assertTrue(st["arriving"])
+        self.assertEqual([c["label"] for c in st["cameras"]],
+                         ["camera 1 (sat4103305000)", "camera 2 (sat4103513944)"])
+
+    def test_one_camera_stalls_after_3_s(self):
+        st = pl.streams_status(True, self.cams(0.1, 3.5))
+        self.assertFalse(st["arriving"])
+        self.assertEqual([c["arriving"] for c in st["cameras"]], [True, False])
+        self.assertFalse(pl.streams_status(True, self.cams(0.1, None))["arriving"])
+
+    def test_caption(self):
+        self.assertEqual(pl.camera_caption(2, "4103513944", 15.0, None), "camera 2 · sat4103513944 · 15.0 frames/s")
+        self.assertEqual(pl.camera_caption(1, "41", 0.0, "no frames from sat_cam1 (satellite not reachable?)"),
+                         "camera 1 · sat41 · no frames from sat_cam1 (satellite not reachable?)")
+
+
 if __name__ == "__main__":
     unittest.main()
