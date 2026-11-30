@@ -6,8 +6,9 @@ Run on the SATELLITE camera computer (Ubuntu), e.g. from the desktop launcher or
     satellite/camera_pc_window.sh [--screenshot PATH --quit-after SECONDS] [--fake]
 
 On opening, workers (a) start the camera Thalamus (bash satellite/launch_satellite.sh) unless something
-already answers on localhost:thalamus_port, (b) connect to it with the TLS certificates and switch the camera
-node (camera_node, "thorcam1") on, retrying until the node exists, (c) start satellite/clock_logger.py unless
+already answers on localhost:thalamus_port, (b) connect to it with the TLS certificates and switch every camera
+node on (setting camera_nodes; [] = every THORCAM node in configs/satellite_thorcam.json, today thorcam1 and
+thorcam2; one "Cameras: on/off" button for all), retrying until the nodes exist, (c) start satellite/clock_logger.py unless
 something already answers on localhost:clock_log_port.  Status is polled every ~3 s: Thalamus, camera node,
 and for each laptop address whether the laptop answers (newest ping row of the local clock log), plus this
 computer's IPv4 addresses.  On close only the children this window started are stopped.
@@ -22,6 +23,7 @@ Threads: as in satellite_window.py: the GUI thread never blocks; workers put res
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import queue
 import sys
@@ -66,7 +68,13 @@ class Controller:
         self.settings_warning = None
         self.note = None                       # orange one-off note (e.g. restart the clock logger yourself)
         self.camera_wanted = True
-        self.camera_on = None
+        self.camera_on = None                  # all cameras on (True), any off (False), not known yet (None)
+        self.camera_states: dict = {}          # node -> True/False/None
+        try:
+            sat_cfg = json.loads(cl.SATELLITE_CONFIG.read_text(encoding="utf-8"))
+        except Exception:
+            sat_cfg = None
+        self.camera_nodes = cl.camera_nodes(settings, sat_cfg)
         self.connected = False
         self.control_error = None
         self.states = {"thalamus": {"state": "unknown", "text": "camera Thalamus: not checked yet", "error": None},
@@ -111,6 +119,7 @@ class Controller:
         self.states = {"thalamus": {"state": "found", "text": "camera Thalamus: found running", "error": None},
                        "logger": {"state": "started", "text": "clock logger: started here", "error": None}}
         self.connected, self.camera_on = True, True
+        self.camera_states = {n: True for n in self.camera_nodes}
         self.laptops = [
             {"label": "cable", "answering": True,
              "text": "laptop (cable) 192.168.50.20: answering, round trip 1.2 ms"},
@@ -150,6 +159,7 @@ class Controller:
                 self.states = res.get("states", self.states)
                 self.connected = res.get("connected", False)
                 self.camera_on = res.get("camera_on")
+                self.camera_states = res.get("camera_states", {})
                 self.control_error = res.get("error")
                 self.step = res.get("step")
             elif name == "clock":
@@ -167,21 +177,29 @@ class Controller:
         out = {"states": states, "connected": False, "camera_on": None, "error": None, "step": None}
         if states["thalamus"]["state"] not in ("found", "started"):
             return out
-        node = self.settings["camera_node"]
         try:
             if not self.control.connected:
                 self.control.connect()          # bounded by its own timeout; raises ServiceError
             out["connected"] = True
-            cam = self.control.get_node(node)
-            if cam is None:
-                out["error"] = "Thalamus has no node %r yet (retrying)" % node
-                return out
-            on = bool(cam.get("Running"))
-            if on != self.camera_wanted and now - self.last_camera_try >= CAMERA_RETRY_S:
+            states, missing = {}, []
+            retry = now - self.last_camera_try >= CAMERA_RETRY_S
+            for node in self.camera_nodes:
+                cam = self.control.get_node(node)
+                if cam is None:
+                    states[node] = None
+                    missing.append(node)
+                    continue
+                on = bool(cam.get("Running"))
+                if on != self.camera_wanted and retry:
+                    self.control.set_node_property(node, "Running", self.camera_wanted)
+                    on = self.camera_wanted
+                states[node] = on
+            if retry:
                 self.last_camera_try = now
-                self.control.set_node_property(node, "Running", self.camera_wanted)
-                on = self.camera_wanted
-            out["camera_on"] = on
+            out["camera_states"] = states
+            out["camera_on"] = cl.cameras_on(states)
+            if missing:
+                out["error"] = "Thalamus has no node %s yet (retrying)" % ", ".join(repr(m) for m in missing)
         except Exception as exc:
             out["error"] = _short(exc, 200)
             try:
@@ -255,13 +273,14 @@ class Controller:
             t["state"], self.camera_on, self.laptops,
             has_servers=bool(cl.laptop_servers(self.settings)), thalamus_error=t.get("error"),
             logger_state=lg["state"])
+        if len(self.camera_nodes) > 1:
+            text = text.replace("camera on,", "cameras on,", 1)
         if self.note and level == cl.GREEN:
             level = cl.ORANGE
-        node = self.settings["camera_node"]
-        cam = ("camera node %s: not known yet" % node if self.camera_on is None
-               else "camera node %s: %s" % (node, "running" if self.camera_on else "off"))
-        lines = [t["text"] + (" (%s)" % t["error"] if t.get("error") else ""),
-                 cam + (" (%s)" % self.control_error if self.control_error else ""),
+        cams = cl.camera_lines(self.camera_nodes, self.camera_states)
+        if self.control_error:
+            cams[-1] += " (%s)" % self.control_error
+        lines = [t["text"] + (" (%s)" % t["error"] if t.get("error") else "")] + cams + [
                  lg["text"] + (" (%s)" % lg["error"] if lg.get("error") else "")]
         lines += [l["text"] for l in self.laptops] or (
             ["no laptop address set (Settings…)"] if not cl.laptop_servers(self.settings) else [])
@@ -270,7 +289,8 @@ class Controller:
             if extra:
                 lines.append(extra)
         return {"level": level, "text": text, "detail": "\n".join(lines),
-                "button": "Camera: on" if self.camera_on else "Camera: off",
+                "button": ("Cameras: on" if self.camera_on else "Cameras: off") if len(self.camera_nodes) > 1
+                          else ("Camera: on" if self.camera_on else "Camera: off"),
                 "note": self.note}
 
     def shutdown(self):

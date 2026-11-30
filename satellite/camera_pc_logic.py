@@ -21,7 +21,7 @@ GREEN, ORANGE, RED = "green", "orange", "red"
 DEFAULT_SETTINGS = {
     "laptop_address_cable": "192.168.50.20",
     "laptop_address_router": "",
-    "camera_node": "thorcam1",
+    "camera_nodes": [],              # camera nodes to switch on; [] = every THORCAM node in the satellite config
     "thalamus_port": 50050,
     "clock_log_port": 50061,
     "certs_dir": "~/certs",
@@ -185,6 +185,42 @@ def laptop_state(label: str, address: str, row: Optional[dict], now_mono_ns: int
     return {"label": label, "answering": False, "text": "%s: no answer for %.0f s" % (name, age)}
 
 
+# ---------------------------------------------------------------- cameras
+SATELLITE_CONFIG = _HERE / "configs" / "satellite_thorcam.json"
+
+
+def thorcam_nodes(config: dict) -> list[str]:
+    """Names of the THORCAM (camera) nodes in a satellite Thalamus config, in file order."""
+    return [n["name"] for n in config.get("nodes", []) if n.get("type") == "THORCAM" and n.get("name")]
+
+
+def camera_nodes(settings: dict, config: Optional[dict]) -> list[str]:
+    """Camera nodes this window switches on: the camera_nodes setting if set, else every THORCAM node in the
+    config, else ["thorcam1"] (old single-camera setting camera_node is honoured too)."""
+    if settings.get("camera_nodes"):
+        return [str(n) for n in settings["camera_nodes"]]
+    found = thorcam_nodes(config or {})
+    if found:
+        return found
+    return [str(settings.get("camera_node") or "thorcam1")]
+
+
+def cameras_on(states: dict) -> Optional[bool]:
+    """All cameras on -> True; any known off -> False; any not known yet (None) or no cameras -> None."""
+    vals = list(states.values())
+    if not vals or any(v is None for v in vals):
+        return None if not any(v is False for v in vals) else False
+    return all(vals)
+
+
+def camera_lines(nodes: list[str], states: dict) -> list[str]:
+    out = []
+    for n in nodes:
+        v = states.get(n)
+        out.append("camera node %s: %s" % (n, "not known yet" if v is None else ("running" if v else "off")))
+    return out
+
+
 # ---------------------------------------------------------------- status colour
 def decide_status(thalamus_state: str, camera_on: Optional[bool], laptops: list[dict],
                   has_servers: bool = True, thalamus_error: Optional[str] = None,
@@ -202,9 +238,9 @@ def decide_status(thalamus_state: str, camera_on: Optional[bool], laptops: list[
     if thalamus_state == "off":
         return ORANGE, "camera Thalamus is not running"
     if camera_on is None:
-        return ORANGE, "connecting to Thalamus, waiting for the camera node…"
+        return ORANGE, "connecting to Thalamus, waiting for the camera nodes…"
     if not camera_on:
-        return ORANGE, "camera is off (switching on)"
+        return ORANGE, "a camera is off (switching on)"
     if not has_servers:
         return RED, "no laptop address set (Settings…)"
     if logger_state == "error":

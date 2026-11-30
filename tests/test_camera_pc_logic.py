@@ -20,7 +20,7 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(s, cl.DEFAULT_SETTINGS)
             self.assertEqual(json.loads(p.read_text()), cl.DEFAULT_SETTINGS)
             self.assertEqual(s["laptop_address_cable"], "192.168.50.20")
-            self.assertEqual(s["camera_node"], "thorcam1")
+            self.assertEqual(s["camera_nodes"], [])
             self.assertIs(s["show_thalamus_window"], False)
 
     def test_migration_adds_missing_keys_keeps_values(self):
@@ -265,3 +265,31 @@ class LoggerSwapTest(unittest.TestCase):
         th.join(2)
         self.assertEqual(started[-1], new_cmd)
         self.assertEqual(started.count(["logger", "--server", "cable=x"]), 1)   # the old one never came back
+
+
+class CameraNodesTest(unittest.TestCase):
+    CFG = {"nodes": [{"name": "thorcam1", "type": "THORCAM"}, {"name": "thorcam1_h264", "type": "MEDIA_CONVERTER"},
+                     {"name": "thorcam2", "type": "THORCAM"}, {"name": "thorcam2_h264", "type": "MEDIA_CONVERTER"}]}
+
+    def test_nodes_from_config_setting_and_fallback(self):
+        self.assertEqual(cl.camera_nodes({}, self.CFG), ["thorcam1", "thorcam2"])
+        self.assertEqual(cl.camera_nodes({"camera_node": "thorcam1"}, self.CFG), ["thorcam1", "thorcam2"])
+        self.assertEqual(cl.camera_nodes({"camera_nodes": ["thorcam2"]}, self.CFG), ["thorcam2"])
+        self.assertEqual(cl.camera_nodes({}, None), ["thorcam1"])
+        self.assertEqual(cl.camera_nodes({"camera_node": "camX"}, {"nodes": []}), ["camX"])
+
+    def test_repo_config_has_both_cameras(self):
+        cfg = json.loads(cl.SATELLITE_CONFIG.read_text())
+        self.assertEqual(cl.thorcam_nodes(cfg), ["thorcam1", "thorcam2"])
+        serials = {n["name"]: n.get("Camera") for n in cfg["nodes"] if n.get("type") == "THORCAM"}
+        self.assertEqual(serials, {"thorcam1": "UI124xSE-M:4103305000", "thorcam2": "UI124xSE-M:4103513944"})
+        h264 = {n["name"]: n.get("Source") for n in cfg["nodes"] if n.get("type") == "MEDIA_CONVERTER"}
+        self.assertEqual(h264, {"thorcam1_h264": "thorcam1", "thorcam2_h264": "thorcam2"})
+
+    def test_cameras_on(self):
+        self.assertIs(cl.cameras_on({"a": True, "b": True}), True)
+        self.assertIs(cl.cameras_on({"a": True, "b": False}), False)
+        self.assertIs(cl.cameras_on({"a": None, "b": False}), False)
+        self.assertIsNone(cl.cameras_on({"a": True, "b": None}))
+        self.assertIsNone(cl.cameras_on({}))
+        self.assertEqual(cl.camera_lines(["a", "b"], {"a": True}), ["camera node a: running", "camera node b: not known yet"])
