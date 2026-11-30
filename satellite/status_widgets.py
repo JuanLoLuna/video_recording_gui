@@ -78,40 +78,67 @@ def build(q):
             p.end()
 
     class StatusPanel(q.QWidget):
-        """One big overall line (coloured dot + text + optional red REC badge), then rows
-        dot | label | value in three aligned columns."""
+        """Top: one big overall line (coloured dot + text) with the red REC badge right-aligned.  Below it a
+        collapsible "Indicators ▸ · n ok" box with the rows (dot | label | value) in two columns.
+        on_toggle(bool) is called when the user opens or closes the box."""
 
-        def __init__(self):
+        def __init__(self, open_: bool = False, on_toggle=None):
             super().__init__()
+            self._on_toggle = on_toggle
             v = q.QVBoxLayout(self)
             v.setContentsMargins(0, 0, 0, 0)
+            top = q.QHBoxLayout()
             self.overall = q.QLabel()
             self.overall.setWordWrap(True)
             self.overall.setTextFormat(Qt.TextFormat.RichText)
-            f = self.overall.font()
-            f.setPointSize(17)
-            self.overall.setFont(f)
-            v.addWidget(self.overall)
-            self.grid = q.QGridLayout()
-            self.grid.setContentsMargins(4, 6, 0, 6)
-            self.grid.setHorizontalSpacing(10)
-            self.grid.setVerticalSpacing(5)
-            self.grid.setColumnMinimumWidth(1, 120)
+            self.badge = q.QLabel()
+            self.badge.setTextFormat(Qt.TextFormat.RichText)
+            self.badge.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            for w in (self.overall, self.badge):
+                f = w.font()
+                f.setPointSize(17)
+                w.setFont(f)
+            self.badge.setVisible(False)
+            top.addWidget(self.overall, 1)
+            top.addWidget(self.badge, 0)
+            v.addLayout(top)
+            self.button = q.QToolButton()
+            self.button.setCheckable(True)
+            self.button.setChecked(bool(open_))
+            self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            self.button.setAutoRaise(True)
+            self.button.toggled.connect(self._toggled)
+            v.addWidget(self.button, 0, Qt.AlignmentFlag.AlignLeft)
+            self.box = q.QWidget()
+            self.box.setStyleSheet("")
+            self.grid = q.QGridLayout(self.box)
+            self.grid.setContentsMargins(8, 2, 0, 6)
+            self.grid.setHorizontalSpacing(8)
+            self.grid.setVerticalSpacing(4)
             self.grid.setColumnStretch(2, 1)
-            v.addLayout(self.grid)
+            self.grid.setColumnStretch(6, 1)
+            self.grid.setColumnMinimumWidth(3, 24)
+            self.box.setVisible(bool(open_))
+            v.addWidget(self.box)
             self.cells: list = []          # [(dot, label, value)]
+            self._placed = -1
             self._last_rows = None
             self._last_overall = None
+            self._retitle()
+
+        def is_open(self) -> bool:
+            return self.button.isChecked()
 
         def set_overall(self, level: str, text: str, badge=None) -> None:
             key = (level, text, badge)
             if key == self._last_overall:
                 return
             self._last_overall = key
-            s = '<span style="color:%s">●</span> %s' % (sp.COLORS[level], html.escape(text))
+            self.overall.setText('<span style="color:%s">●</span> %s' % (sp.COLORS[level], html.escape(text)))
+            self.badge.setVisible(bool(badge))
             if badge:
-                s += '  <span style="color:%s; font-weight:bold">%s</span>' % (sp.REC_COLOR, html.escape(badge))
-            self.overall.setText(s)
+                self.badge.setText('<span style="color:%s; font-weight:bold">%s</span>'
+                                   % (sp.REC_COLOR, html.escape(badge)))
 
         def set_rows(self, rows: list) -> None:
             rows = [tuple(r) for r in rows]
@@ -119,17 +146,21 @@ def build(q):
                 return
             self._last_rows = rows
             while len(self.cells) < len(rows):
-                i = len(self.cells)
                 dot, label, value = q.QLabel("●"), q.QLabel(), q.QLabel()
-                value.setWordWrap(True)
+                value.setWordWrap(False)          # one line per indicator: the window widens instead
                 value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
                 label.setStyleSheet("color: #777;")
-                dot.setAlignment(Qt.AlignmentFlag.AlignTop)
-                label.setAlignment(Qt.AlignmentFlag.AlignTop)
-                value.setAlignment(Qt.AlignmentFlag.AlignTop)
-                for col, w in enumerate((dot, label, value)):
-                    self.grid.addWidget(w, i, col)
+                for w in (dot, label, value):
+                    w.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
                 self.cells.append((dot, label, value))
+            if self._placed != len(rows):      # re-place in two columns when the number of rows changes
+                self._placed = len(rows)
+                for cell in self.cells:
+                    for w in cell:
+                        self.grid.removeWidget(w)
+                for (r, b), cell in zip(sp.two_column_cells(len(rows)), self.cells):
+                    for col, w in enumerate(cell):
+                        self.grid.addWidget(w, r, b * 4 + col)
             for i, (dot, label, value) in enumerate(self.cells):
                 show = i < len(rows)
                 for w in (dot, label, value):
@@ -139,6 +170,16 @@ def build(q):
                     dot.setStyleSheet("color: %s;" % sp.COLORS[level])
                     label.setText(lab)
                     value.setText(text)
+            self._retitle()
+
+        def _retitle(self) -> None:
+            self.button.setText(sp.indicators_title(self.button.isChecked(), self._last_rows or []))
+
+        def _toggled(self, on: bool) -> None:
+            self.box.setVisible(on)
+            self._retitle()
+            if self._on_toggle:
+                self._on_toggle(on)
 
     class DetailsSection(q.QWidget):
         """A checkable "Details ▸/▾" button; open shows the lines in small monospace text.  on_toggle(bool) is

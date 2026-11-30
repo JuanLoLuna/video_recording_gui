@@ -223,6 +223,14 @@ class Controller:
             if warn:
                 self.settings_warning = warn
 
+    def set_indicators_open(self, on: bool):
+        """Indicator box opened/closed: remembered in the settings file (key indicators_open)."""
+        self.settings["indicators_open"] = bool(on)
+        if not self.fake:
+            warn = cl.save_settings(self.settings, self.settings_path)
+            if warn:
+                self.settings_warning = warn
+
     def _drain(self):
         while True:
             try:
@@ -442,7 +450,7 @@ def build_window(ctrl: Controller):
             self.setMinimumWidth(520)
             self.shown = {}
             lay = q.QVBoxLayout(self)
-            self.panel = W.StatusPanel()
+            self.panel = W.StatusPanel(bool(ctrl.settings.get("indicators_open", False)), self.indicators_toggled)
             self.cam_btn = q.QPushButton()
             self.cam_btn.clicked.connect(ctrl.toggle_camera)
             self.set_btn = q.QPushButton("Settings…")
@@ -491,6 +499,7 @@ def build_window(ctrl: Controller):
             """Size the window to what it shows now: wide enough for the pictures side by side (480 px each), as
             high as the layout needs at that width; never beyond the screen."""
             w = 480 * len(ctrl.camera_nodes) + 40 if self._pics_visible else 560
+            w = max(w, self.layout().minimumSize().width())   # the open indicator box keeps one line per row
             if self._avail:
                 w = min(w, self._avail.width() - 40)
             h = self.layout().totalHeightForWidth(w)
@@ -510,6 +519,10 @@ def build_window(ctrl: Controller):
             self.details.set_lines(v.get("details") or [])
             self.cam_btn.setText(v["button"])
             self.show_previews(v)
+
+        def indicators_toggled(self, on):
+            ctrl.set_indicators_open(on)
+            q.QTimer.singleShot(0, self.fit)
 
         def details_toggled(self, on):
             ctrl.set_details_open(on)

@@ -56,3 +56,19 @@ class DetailLinesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class IndicatorBoxTest(unittest.TestCase):
+    def test_title_counts(self):
+        rows = [("a", "green", ""), ("b", "green", ""), ("c", "orange", ""), ("d", "grey", "")]
+        self.assertEqual(sp.indicators_title(False, rows), "Indicators ▸ · 2 ok · 1 needs attention")
+        self.assertEqual(sp.indicators_title(True, rows[:2]), "Indicators ▾ · 2 ok")
+        self.assertEqual(sp.indicators_title(False, [("a", "red", ""), ("b", "orange", "")]),
+                         "Indicators ▸ · 2 need attention")
+        self.assertEqual(sp.indicators_title(False, []), "Indicators ▸")
+
+    def test_two_columns_fill_left_first(self):
+        self.assertEqual(sp.two_column_cells(7), [(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (1, 1), (2, 1)])
+        self.assertEqual(sp.two_column_cells(2), [(0, 0), (0, 1)])
+        self.assertEqual(sp.two_column_cells(0), [])

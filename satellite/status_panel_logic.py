@@ -62,3 +62,22 @@ def detail_lines(items: Iterable[tuple[str, Optional[str]]], rows: list,
 
 def details_title(open_: bool, n_lines: int) -> str:
     return ("Details ▾" if open_ else "Details ▸") + ("" if not n_lines else " (%d)" % n_lines)
+
+
+def indicators_title(open_: bool, rows: list) -> str:
+    """Button text of the collapsible indicator box: "Indicators ▸ · 6 ok · 1 needs attention"."""
+    levels = [r[1] for r in rows]
+    ok = levels.count("green")
+    bad = sum(1 for l in levels if l in ("orange", "red"))
+    parts = ["Indicators ▾" if open_ else "Indicators ▸"]
+    if ok:
+        parts.append("%d ok" % ok)
+    if bad:
+        parts.append("%d need%s attention" % (bad, "" if bad > 1 else "s"))
+    return " · ".join(parts)
+
+
+def two_column_cells(n: int) -> list:
+    """(row, block) for n indicator rows in two columns, filled column by column (left gets the extra one)."""
+    half = (n + 1) // 2
+    return [(i, 0) if i < half else (i - half, 1) for i in range(n)]

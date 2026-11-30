@@ -246,6 +246,13 @@ class Controller:
         if warn:
             self.settings_warning = warn
 
+    def set_indicators_open(self, on: bool):
+        """Indicator box opened/closed: remembered in the settings file (key indicators_open)."""
+        self.settings["indicators_open"] = bool(on)
+        warn = wl.update_setting("indicators_open", bool(on), self.settings_path)
+        if warn:
+            self.settings_warning = warn
+
     def start(self):
         for w in self.previews:
             w.start()
@@ -660,7 +667,7 @@ def build_window(ctrl: Controller, settings_path: Path):
             super().__init__()
             self.setWindowTitle("Satellite cameras")
             lay = q.QVBoxLayout(self)
-            self.panel = W.StatusPanel()
+            self.panel = W.StatusPanel(bool(ctrl.settings.get("indicators_open", False)), self.indicators_toggled)
             self.boxes: list = []                 # [{"col", "pic": AspectLabel, "cap": QLabel, "seq": key}] per camera
             self.pics = q.QHBoxLayout()           # pictures side by side
             self.pics.setAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -724,6 +731,10 @@ def build_window(ctrl: Controller, settings_path: Path):
             self.settings_btn.setEnabled(v.get("settings_enabled", False))
             self.show_previews(v.get("previews") or [])
             self.maybe_close()
+
+        def indicators_toggled(self, on):
+            ctrl.set_indicators_open(on)
+            q.QTimer.singleShot(0, self.adjustSize)
 
         def details_toggled(self, on):
             ctrl.set_details_open(on)
