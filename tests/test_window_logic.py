@@ -240,3 +240,23 @@ class ResultLineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClockLabelChoiceTest(unittest.TestCase):
+    # 2026-11-30: the satellite clock log held "laptop" (hand-started logger) and "cable" (window's logger);
+    # Stop refused to sync ("clock log lists 2 labels") while the status line showed synced.
+    def test_network_label_preferred_over_stale_one(self):
+        self.assertEqual(wl.choose_label(["laptop", "cable"], network="cable"), "cable")
+        self.assertEqual(wl.choose_label(["laptop", "router", "cable"], network="cable"), "cable")
+        self.assertEqual(wl.choose_label(["cable", "router"], network="router"), "router")
+
+    def test_configured_and_single_label_still_win(self):
+        self.assertEqual(wl.choose_label(["laptop", "cable"], wanted="laptop", network="cable"), "laptop")
+        self.assertEqual(wl.choose_label(["laptop"], network="cable"), "laptop")
+        self.assertEqual(wl.choose_label(["a", "router"]), "router")
+
+    def test_stop_uses_status_label(self):
+        self.assertEqual(wl.stop_clock_label("", {"label": "cable"}), "cable")
+        self.assertEqual(wl.stop_clock_label("router", {"label": "cable"}), "router")
+        self.assertIsNone(wl.stop_clock_label("", None))
+        self.assertIsNone(wl.stop_clock_label("", {"label": None}))

@@ -215,6 +215,22 @@ class ControllerApplyTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(calls, ["D:/new"])
 
+    def test_stop_syncs_with_the_status_line_label(self):
+        # 2026-11-30: Stop failed "clock log lists 2 labels ['cable', 'laptop']" while the status line was synced.
+        sw, ctrl, svc = self.make()
+        svc.clock_label = None
+        ctrl.clock_result = {"ok": True, "label": "cable"}
+        ctrl.recording = True
+        calls = []
+        svc.stop = lambda out: calls.append(out) or {"ok": True}
+        ctrl.stop_recording()
+        for _ in range(100):
+            if calls:
+                break
+            time.sleep(0.01)
+        self.assertEqual(svc.clock_label, "cable")
+        self.assertEqual(len(calls), 1)
+
     def test_address_change_updates_clock_url_and_drops_stale_result(self):
         sw, ctrl, svc = self.make()
         old_gen = ctrl.clock_gen

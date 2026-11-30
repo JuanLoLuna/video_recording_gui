@@ -96,7 +96,7 @@ class Controller:
         self.settings = settings
         self.control = (make_control or rs.ThalamusControl)(settings["receiver_address"], wl.certs_dir(settings))
         self.service = (make_service or self._default_service)()
-        self.clock = wl.ClockMonitor(wl.clock_log_url(settings), settings["clock_label"])
+        self.clock = wl.ClockMonitor(wl.clock_log_url(settings), settings["clock_label"], network=settings.get("network", ""))
         self.q: queue.Queue = queue.Queue()
         self.busy = None             # None | "starting" | "stopping"
         self.supervising = False
@@ -150,7 +150,7 @@ class Controller:
         if not plan["address_changed"]:
             return
         url = wl.clock_log_url(self.settings)
-        self.clock = wl.ClockMonitor(url, self.settings["clock_label"])
+        self.clock = wl.ClockMonitor(url, self.settings["clock_label"], network=self.settings.get("network", ""))
         self.clock_gen += 1
         self.clock_result = None
         self.last_clock_poll = -1e9
@@ -252,6 +252,9 @@ class Controller:
             return
         self.busy = "stopping"
         out = self.settings["output_dir"]
+        if hasattr(self.service, "clock_label"):
+            # Sync at Stop with the same clock-log label the status line uses (it may pick one of several).
+            self.service.clock_label = wl.stop_clock_label(self.settings.get("clock_label", ""), self.clock_result)
         self._spawn("stop", lambda: self.service.stop(out))
 
     def toggle(self):

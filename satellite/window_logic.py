@@ -219,8 +219,10 @@ def certs_dir(settings: dict) -> Path:
 
 
 # ---------------------------------------------------------------- clock log tail
-def choose_label(labels: list[str], wanted: str = "") -> str:
-    """Configured label if given; else the only one; else 'router' if present, else the first (sorted)."""
+def choose_label(labels: list[str], wanted: str = "", network: str = "") -> str:
+    """Configured label if given; else the only one; else the label named like the network chosen in Settings
+    ("cable"/"router", the names the satellite camera computer window gives its clock logger); else 'router' if
+    present, else the first (sorted). A clock log can hold a stale label from an earlier logger the same day."""
     if wanted:
         return wanted
     labels = sorted(labels)
@@ -228,7 +230,19 @@ def choose_label(labels: list[str], wanted: str = "") -> str:
         raise ValueError("the clock log lists no labels (no <label>_analog.csv)")
     if len(labels) == 1:
         return labels[0]
+    if network and network in labels:
+        return network
     return PREFERRED_LABEL if PREFERRED_LABEL in labels else labels[0]
+
+
+def stop_clock_label(configured: str, clock_result: Optional[dict]) -> Optional[str]:
+    """Label for the recording's sync at Stop: the configured one, else the one the status line last used,
+    else None (receiver_service then accepts only a clock log with a single label)."""
+    if configured:
+        return configured
+    if clock_result and clock_result.get("label"):
+        return clock_result["label"]
+    return None
 
 
 def labels_from_listing(text: str) -> list[str]:
@@ -280,19 +294,19 @@ def last_seconds(analog: list[dict], ping: list[dict], seconds: float = CLOCK_TA
 class ClockMonitor:
     """Fetches the tail of the satellite clock log and fits the clock mapping. poll() never raises."""
 
-    def __init__(self, base_url: str, label: str = "", *,
+    def __init__(self, base_url: str, label: str = "", *, network: str = "",
                  get_lines: Callable[[str], Iterable[str]] = http_lines,
                  now_ns: Callable[[], int] = time.perf_counter_ns,
                  tail_s: float = CLOCK_TAIL_S):
         self.base = base_url if base_url.endswith("/") else base_url + "/"
-        self.wanted = label
+        self.wanted, self.network = label, network
         self.get_lines, self.now_ns, self.tail_s = get_lines, now_ns, tail_s
 
     def poll(self) -> dict:
         label = self.wanted
         try:
             if not label:
-                label = choose_label(labels_from_listing("".join(self.get_lines(self.base))))
+                label = choose_label(labels_from_listing("".join(self.get_lines(self.base))), network=self.network)
             analog = fetch_tail(self.get_lines, "%s%s_analog.csv?tail=%d" % (self.base, label, ANALOG_TAIL_LINES), ANALOG_TAIL_LINES)
             ping = fetch_tail(self.get_lines, "%s%s_ping.csv?tail=%d" % (self.base, label, PING_TAIL_LINES), PING_TAIL_LINES)
         except Exception as exc:  # network, 404, parsing
