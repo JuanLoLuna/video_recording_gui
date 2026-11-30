@@ -4,7 +4,7 @@
       "name": "thorcam1",
       "type": "THORCAM",
       "Running": false,
-      "View": true,
+      "View": false,
       "Desired": {
         "AcquisitionFrameRate": 14.997947649269046,
         "ExposureTime": 66620.91228070176,
@@ -38,7 +38,7 @@
       "name": "thorcam2",
       "type": "THORCAM",
       "Running": false,
-      "View": true,
+      "View": false,
       "Desired": {
         "AcquisitionFrameRate": 14.997947649269046,
         "ExposureTime": 66620.91228070176,

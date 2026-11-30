@@ -61,6 +61,13 @@ Settings: satellite/configs/window.local.json (git-ignored; created with these d
                      from the H264 node sat_cam1 over the receiver connection, 640 px wide, grey   1
   clock_server_port  laptop port of the clock service (Sleeve server.exe uses 50050)            50050
 
+Window layout: one big overall line (coloured dot + the main problem, or "All good — ready to record";
+while recording a red "● REC hh:mm:ss", the Record button is red "■ Stop recording" and the window title starts
+with "● REC "), then one row per item (Sync, Network, Receiver, Clock server, one per camera, Recording;
+rows from window_logic.status_rows), the buttons (all 40 px high), the pictures (hidden when Preview is off),
+and at the bottom a collapsible "Details" section (setting details_open, default false) with one
+"label: message" line per error.  Layout widgets: status_widgets.py; texts and colours: status_panel_logic.py.
+
 Colours: green = synced, receiver connected, (recording and file growing); orange = busy, or clock log's
 newest sample older than 10 s, or the recording file has not grown for 3 s; red = not synced, clock log
 unreachable, or receiver not reachable.
@@ -89,6 +96,7 @@ import window_logic as wl  # noqa: E402
 import window_processes as wp  # noqa: E402
 import preview as pv  # noqa: E402
 import preview_logic as pl  # noqa: E402
+import status_panel_logic as sp  # noqa: E402
 
 TICK_MS = 500
 RECEIVER_POLL_S = 2.0
@@ -228,6 +236,13 @@ class Controller:
             w.set_enabled(on)
         self.settings["preview_enabled"] = bool(on)
         warn = wl.update_setting("preview_enabled", bool(on), self.settings_path)
+        if warn:
+            self.settings_warning = warn
+
+    def set_details_open(self, on: bool):
+        """Details section opened/closed: remembered in the settings file (key details_open)."""
+        self.settings["details_open"] = bool(on)
+        warn = wl.update_setting("details_open", bool(on), self.settings_path)
         if warn:
             self.settings_warning = warn
 
@@ -444,31 +459,37 @@ class Controller:
         now = time.monotonic() if now is None else now
         recording = self.recording or self.busy == "stopping"
         states = dict(self.service_states)
-        service_errors = [st["text"] for st in states.values() if st["state"] == "error"]
         previews = list(self.previews)
         snaps = [w.snapshot() for w in previews]
         cams = wl.camera_list(self.settings)
-        stream = (pl.streams_status(self.camera_on, [
-            {"index": i, "serial": cams[i - 1]["serial"] if i <= len(cams) else "?",
-             "fps": sn["fps"], "age_s": sn["frame_age_s"]} for i, sn in enumerate(snaps, 1)])
-            if snaps and all(sn["enabled"] for sn in snaps) else None)
-        level, text = wl.decide_status({
-            "busy": self.busy, "receiver_connected": self.connected, "recording": recording,
-            "elapsed_s": (now - self.rec_t0) if self.rec_t0 is not None else 0,
+        elapsed = (now - self.rec_t0) if self.rec_t0 is not None else 0
+        previews_on = bool(snaps) and all(sn["enabled"] for sn in snaps)
+        panel = {
+            "busy": self.busy, "receiver_connected": self.connected, "recording": recording, "elapsed_s": elapsed,
             "rate_bps": self.growth.rate_bps, "stalled_s": self.growth.stalled_s(now),
-            "clock": self.clock_result, "network": self.settings.get("network"), "step": self.step, "camera_on": self.camera_on, "stream": stream,
-            "clock_server_note": next((st["text"] for k, st in states.items()
-                                       if k == "clock" and st["state"] in ("found", "started")), None),
-            "service_errors": service_errors})
-        detail = [e for e in (self.settings_warning,
-                              *[st["error"] for st in states.values() if st["state"] == "error"],
-                              None if self.connected else self.receiver_error,
-                              (self.clock_result or {}).get("error")) if e]
-        return {"level": level, "text": text, "detail": " | ".join(detail),
-                "button": "Stop recording" if recording else "Start recording",
-                "button_enabled": self.busy is None, "result": self.result_line,
+            "clock": self.clock_result, "network": self.settings.get("network"),
+            "satellite_address": self.settings.get("satellite_address"), "step": self.step,
+            "camera_on": self.camera_on, "service_states": states, "notice": self.notice,
+            "settings_warning": self.settings_warning, "result": self.result_line,
+            "receiver_error": self.receiver_error,
+            "cameras": [{"index": i, "serial": cams[i - 1]["serial"] if i <= len(cams) else "?",
+                         "fps": sn["fps"], "age_s": sn["frame_age_s"], "error": sn["error"],
+                         "measured": previews_on} for i, sn in enumerate(snaps, 1)]}
+        if not snaps:      # previews disabled (preview_max_fps = 0): still one row per camera
+            panel["cameras"] = [{"index": i, "serial": c["serial"], "measured": False}
+                                for i, c in enumerate(cams, 1)]
+        rows = wl.status_rows(panel)
+        level, text = wl.overall_status(rows, recording, self.busy)
+        details = sp.detail_lines(wl.detail_items(panel), rows)
+        return {"level": level, "text": text, "rows": rows, "details": details,
+                "recording": recording, "elapsed_s": elapsed,
+                "badge": sp.rec_badge(elapsed) if recording else None,
+                "title": sp.window_title("Satellite cameras", recording),
+                "button": "■ Stop recording" if recording else "Start recording",
+                "button_enabled": self.busy is None,
                 "previews": [{"index": i, "serial": cams[i - 1]["serial"] if i <= len(cams) else "?", "snap": sn}
                              for i, sn in enumerate(snaps, 1)],
+                "preview_on": previews_on,
                 "settings_enabled": self.can_change_settings(), "notice": self.notice}
 
     def shutdown(self):
@@ -609,49 +630,68 @@ def build_settings_dialog(settings: dict, parent=None):
     return SettingsDialog()
 
 
-def build_window(ctrl: Controller, settings_path: Path):
-    from thalamus.qt import (QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QMessageBox,
-                             QTimer, Qt, QSizePolicy, QImage, QPixmap, QPainter, QColor)
+class _LazyQt:
+    """Qt names from thalamus.qt (the window's Qt), falling back to PyQt6 QtWidgets/QtCore/QtGui."""
 
-    class Window(QWidget):
+    def __getattr__(self, name):
+        import thalamus.qt as tq
+        obj = getattr(tq, name, None)
+        if obj is None:
+            from PyQt6 import QtWidgets, QtCore, QtGui
+            for mod in (QtWidgets, QtCore, QtGui):
+                obj = getattr(mod, name, None)
+                if obj is not None:
+                    break
+            else:
+                raise AttributeError(name)
+        setattr(self, name, obj)
+        return obj
+
+
+def build_window(ctrl: Controller, settings_path: Path):
+    import status_widgets as sw
+    q = _LazyQt()
+    W = sw.build(q)
+    Qt = q.Qt
+    BTN_H = sw.BUTTON_HEIGHT
+
+    class Window(q.QWidget):
         def __init__(self):
             super().__init__()
             self.setWindowTitle("Satellite cameras")
-            lay = QVBoxLayout(self)
-            self.status = QLabel()
-            self.status.setWordWrap(True)
-            self.status.setTextFormat(Qt.TextFormat.RichText)
-            f = self.status.font()
-            f.setPointSize(15)
-            self.status.setFont(f)
-            self.detail = QLabel()
-            self.detail.setWordWrap(True)
-            self.detail.setStyleSheet("color: #777;")
-            self.result = QLabel("")
-            self.result.setWordWrap(True)
-            self.boxes: list = []                 # [{"pic": QLabel, "cap": QLabel, "seq": key}] per camera
-            self.pics = QHBoxLayout()             # pictures side by side
+            lay = q.QVBoxLayout(self)
+            self.panel = W.StatusPanel()
+            self.boxes: list = []                 # [{"col", "pic": AspectLabel, "cap": QLabel, "seq": key}] per camera
+            self.pics = q.QHBoxLayout()           # pictures side by side
             self.pics.setAlignment(Qt.AlignmentFlag.AlignLeft)
-            self.pics_holder = QWidget()
-            self.pics_holder.setLayout(self.pics)
             self.pics.setContentsMargins(0, 0, 0, 0)
-            self.button = QPushButton()
-            self.button.setMinimumHeight(40)
+            self.pics_holder = q.QWidget()
+            self.pics_holder.setLayout(self.pics)
+            self.button = q.QPushButton()
             self.button.clicked.connect(ctrl.toggle)
-            self.preview_btn = QPushButton()
+            self.preview_btn = q.QPushButton()
             self.preview_btn.setEnabled(bool(ctrl.previews))
             self.preview_btn.clicked.connect(self.toggle_preview)
-            self.settings_btn = QPushButton("Settings…")
+            self.settings_btn = q.QPushButton("Settings…")
             self.settings_btn.clicked.connect(self.open_settings)
-            self.notice = QLabel("")
-            self.notice.setWordWrap(True)
-            row = QHBoxLayout()
-            row.addWidget(self.button, 1)
-            row.addWidget(self.preview_btn)
-            row.addWidget(self.settings_btn)
-            for w in (self.status, self.detail, self.notice, row, self.result, self.pics_holder):
-                lay.addLayout(w) if isinstance(w, QHBoxLayout) else lay.addWidget(w)
-            self.timer = QTimer(self)
+            for b in (self.button, self.preview_btn, self.settings_btn):
+                b.setFixedHeight(BTN_H)
+            self.preview_btn.setMinimumWidth(sw.SECONDARY_BUTTON_WIDTH)
+            self.settings_btn.setMinimumWidth(sw.SECONDARY_BUTTON_WIDTH)
+            self.button.setMinimumWidth(220)
+            row = q.QHBoxLayout()
+            row.addWidget(self.button, 2)
+            row.addWidget(self.preview_btn, 1)
+            row.addWidget(self.settings_btn, 1)
+            self.details = W.DetailsSection(bool(ctrl.settings.get("details_open", False)), self.details_toggled)
+            lay.addWidget(self.panel)
+            lay.addLayout(row)
+            lay.addWidget(self.pics_holder)
+            lay.addStretch(1)
+            lay.addWidget(self.details)
+            self._pics_visible = None
+            self._rec_style = None
+            self.timer = q.QTimer(self)
             self.timer.timeout.connect(self.refresh)
             self.timer.start(TICK_MS)
             self.refresh()
@@ -661,26 +701,33 @@ def build_window(ctrl: Controller, settings_path: Path):
                 ctrl.tick()
                 v = ctrl.view()
             except Exception as exc:  # the window must never crash
-                v = {"level": wl.RED, "text": "internal error: %s" % wl._short(exc), "detail": "",
-                     "button": self.button.text() or "Start recording", "button_enabled": True, "result": None,
-                     "previews": [], "settings_enabled": False, "notice": None}
-            self.status.setText('<span style="color:%s">●</span> %s' % (COLORS[v["level"]], v["text"]))
-            self.detail.setText(v["detail"])
-            self.detail.setVisible(bool(v["detail"]))
+                v = {"level": wl.RED, "text": "internal error: %s" % wl._short(exc), "rows": [], "details": [],
+                     "badge": None, "recording": False, "title": "Satellite cameras",
+                     "button": self.button.text() or "Start recording", "button_enabled": True,
+                     "previews": [], "preview_on": False, "settings_enabled": False}
+            self.panel.set_overall(v["level"], v["text"], v.get("badge"))
+            self.panel.set_rows(v.get("rows") or [])
+            self.details.set_lines(v.get("details") or [])
+            title = v.get("title") or "Satellite cameras"
+            if title != self.windowTitle():
+                self.setWindowTitle(title)
             self.button.setText(v["button"])
             self.button.setEnabled(v["button_enabled"])
+            rec = bool(v.get("recording"))
+            if rec != self._rec_style:
+                self._rec_style = rec
+                self.button.setStyleSheet(
+                    "QPushButton { background-color: #d32f2f; color: white; font-weight: bold; "
+                    "border: 1px solid #9a1f1f; border-radius: 4px; }"
+                    "QPushButton:hover { background-color: #e04545; }"
+                    "QPushButton:disabled { background-color: #e57373; border-color: #c25a5a; }" if rec else "")
             self.settings_btn.setEnabled(v.get("settings_enabled", False))
-            notice = v.get("notice")
-            self.notice.setVisible(bool(notice))
-            if notice:
-                self.notice.setText(notice[1])
-                self.notice.setStyleSheet("color: %s;" % COLORS[notice[0]])
-            if v["result"]:
-                lvl, txt = v["result"]
-                self.result.setText(txt)
-                self.result.setStyleSheet("color: %s;" % COLORS[lvl])
             self.show_previews(v.get("previews") or [])
             self.maybe_close()
+
+        def details_toggled(self, on):
+            ctrl.set_details_open(on)
+            q.QTimer.singleShot(0, self.adjustSize)
 
         def open_settings(self):
             if not ctrl.can_change_settings():
@@ -697,52 +744,54 @@ def build_window(ctrl: Controller, settings_path: Path):
                 self.refresh()
 
         def _fit_boxes(self, n):
-            """One (picture, caption) box per camera: 1 camera 640x400, several ~480x384 side by side."""
+            """One (picture, caption) box per camera: 1 camera 640 px wide, several 480 px side by side; the
+            height of each box follows the picture's aspect ratio (no filler)."""
             while len(self.boxes) > n:
                 b = self.boxes.pop()
                 self.pics.removeWidget(b["col"])
                 b["col"].deleteLater()
             while len(self.boxes) < n:
-                col = QWidget()
-                cl = QVBoxLayout(col)
+                col = q.QWidget()
+                cl = q.QVBoxLayout(col)
                 cl.setContentsMargins(0, 0, 0, 0)
-                pic = QLabel("preview off")
-                pic.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                pic.setWordWrap(True)
-                pic.setStyleSheet("background: #bdbdbd; color: #555; font-size: 18px;")
-                cap = QLabel("")
+                pic = W.AspectLabel()
+                pic.setText("waiting for the first picture…")
+                cap = q.QLabel("")
                 cap.setStyleSheet("color: #777;")
                 cap.setWordWrap(True)
                 cl.addWidget(pic)
                 cl.addWidget(cap)
+                cl.addStretch(1)
                 self.pics.addWidget(col)
                 self.boxes.append({"col": col, "pic": pic, "cap": cap, "seq": None})
-            size = (640, 400) if n <= 1 else (480, 384)
+            width = 640 if n <= 1 else 480
             for b in self.boxes:
-                if b["pic"].size().width() != size[0] or b["pic"].size().height() != size[1]:
-                    b["pic"].setFixedSize(*size)
+                if b["pic"]._fixed_w != width:
+                    b["pic"].fix_width(width)
                     b["seq"] = None
-                b["cap"].setFixedWidth(size[0])
+                b["cap"].setFixedWidth(width)
 
         def show_previews(self, items):
             on = bool(items) and all(it["snap"]["enabled"] for it in items)
             self.preview_btn.setText("Preview: on" if on else "Preview: off")
+            if on != self._pics_visible:       # preview off collapses the picture area and shrinks the window
+                self._pics_visible = on
+                self.pics_holder.setVisible(on)
+                q.QTimer.singleShot(0, self.adjustSize)
+            if not on:
+                for b in self.boxes:
+                    b["seq"] = None
+                return
             self._fit_boxes(len(items))
             for b, it in zip(self.boxes, items):
                 self.show_preview(b, it["index"], it["serial"], it["snap"])
 
         def show_preview(self, box, index, serial, snap):
             pic, cap = box["pic"], box["cap"]
-            if not snap["enabled"]:
-                cap.setText("")
-                box["seq"] = None
-                pic.setPixmap(QPixmap())
-                pic.setText("preview off")
-                return
             age = snap["picture_age_s"]
-            cap.setText(pl.camera_caption(index, serial, snap["fps"], snap["error"]))
+            cap.setText(pl.camera_caption(index, serial, snap["fps"], None))   # the reason is in the status row
             if snap["picture"] is None:
-                pic.setPixmap(QPixmap())
+                pic.set_picture(None)
                 pic.setText(snap["error"] or pl.picture_caption(age, snap["error"]))
                 box["seq"] = None
                 return
@@ -752,18 +801,18 @@ def build_window(ctrl: Controller, settings_path: Path):
                 return
             box["seq"] = key
             w, h, stride, data = snap["picture"]
-            img = QImage(data, w, h, stride, QImage.Format.Format_Grayscale8).copy()
-            pm = QPixmap.fromImage(img).scaled(pic.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                                               Qt.TransformationMode.SmoothTransformation)
+            img = q.QImage(data, w, h, stride, q.QImage.Format.Format_Grayscale8).copy()
+            pm = q.QPixmap.fromImage(img)
             if stale:  # grey it out
-                faded = QPixmap(pm.size())
-                faded.fill(QColor("#bdbdbd"))
-                p = QPainter(faded)
+                faded = q.QPixmap(pm.size())
+                faded.fill(q.QColor("#bdbdbd"))
+                p = q.QPainter(faded)
                 p.setOpacity(0.3)
                 p.drawPixmap(0, 0, pm)
                 p.end()
                 pm = faded
-            pic.setPixmap(pm)
+            pic.set_ratio(h / w)
+            pic.set_picture(pm)
 
         def maybe_close(self):
             if ctrl.close_after_stop and ctrl.busy is None and not ctrl.recording:
@@ -776,11 +825,11 @@ def build_window(ctrl: Controller, settings_path: Path):
                 event.ignore()
                 return
             if ctrl.recording or ctrl.busy == "starting":
-                btn = QMessageBox.question(
+                btn = q.QMessageBox.question(
                     self, "Satellite cameras", "Stop recording?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No)
-                if btn != QMessageBox.StandardButton.Yes:
+                    q.QMessageBox.StandardButton.Yes | q.QMessageBox.StandardButton.No,
+                    q.QMessageBox.StandardButton.No)
+                if btn != q.QMessageBox.StandardButton.Yes:
                     event.ignore()
                     return
                 ctrl.close_after_stop = True

@@ -289,6 +289,134 @@ class MultiCameraStatusAndResultTests(unittest.TestCase):
         self.assertEqual(wl.stop_result_line(res)[1], "Saved: 10 frames · NOT synced: no sync information · D:/r")
 
 
+SVC_OK = {"receiver": {"state": "found", "text": "receiver: found running", "error": None},
+          "clock": {"state": "started", "text": "clock server: started here", "error": None}}
+
+
+def cam(i, serial, fps=15.0, age=0.2, error=None, measured=True):
+    return {"index": i, "serial": serial, "fps": fps, "age_s": age, "error": error, "measured": measured}
+
+
+def panel(**kw):
+    base = {"busy": None, "receiver_connected": True, "recording": False, "clock": OK_CLOCK, "network": "cable",
+            "satellite_address": "192.168.50.10", "service_states": SVC_OK, "camera_on": True,
+            "cameras": [cam(1, "4103305000"), cam(2, "4103513944", 14.9)]}
+    base.update(kw)
+    return base
+
+
+class StatusRowsTests(unittest.TestCase):
+    def rows(self, **kw):
+        return wl.status_rows(panel(**kw))
+
+    def by(self, rows):
+        return {r[0]: r[1:] for r in rows}
+
+    def test_all_good_rows_and_texts(self):
+        rows = self.rows()
+        self.assertEqual([r[0] for r in rows], ["Sync", "Network", "Receiver", "Clock server", "Camera 1",
+                                                 "Camera 2", "Recording"])
+        d = self.by(rows)
+        self.assertEqual(d["Sync"], ("green", "±1.3 ms (router)"))
+        self.assertEqual(d["Network"], ("green", "Cable · 192.168.50.10"))
+        self.assertEqual(d["Receiver"], ("green", "connected"))
+        self.assertEqual(d["Clock server"], ("green", "started by this window"))
+        self.assertEqual(d["Camera 1"], ("green", "sat4103305000 · 15.0 frames/s"))
+        self.assertEqual(d["Camera 2"], ("green", "sat4103513944 · 14.9 frames/s"))
+        self.assertEqual(d["Recording"], ("grey", "not recording"))
+        self.assertEqual(wl.overall_status(rows, False), ("green", "All good — ready to record"))
+
+    def test_sync_rules(self):
+        d = self.by(self.rows(clock=None))
+        self.assertEqual(d["Sync"][0], "orange")
+        self.assertEqual(d["Network"][0], "grey")
+        d = self.by(self.rows(clock={"ok": False, "reachable": True, "error": "x"}))
+        self.assertEqual(d["Sync"], ("red", "NOT synced"))
+        self.assertEqual(d["Network"][0], "green")                  # the satellite answered
+        d = self.by(self.rows(clock={"ok": False, "reachable": False, "error": "x"}))
+        self.assertEqual(d["Sync"], ("red", "clock log unreachable"))
+        self.assertEqual(d["Network"], ("red", "Cable · 192.168.50.10 · satellite not answering"))
+        d = self.by(self.rows(clock={**OK_CLOCK, "age_s": 15.4}))
+        self.assertEqual(d["Sync"], ("orange", "±1.3 ms (router) · clock log 15 s old"))
+
+    def test_receiver_and_clock_server_rules(self):
+        d = self.by(self.rows(receiver_connected=False))
+        self.assertEqual(d["Receiver"], ("red", "not reachable"))
+        self.assertEqual(self.by(self.rows(receiver_connected=False, step="starting receiver…"))["Receiver"],
+                         ("orange", "starting receiver…"))
+        err = {"receiver": {"state": "error", "text": "receiver: stopped", "error": "exit 1"}, "clock": SVC_OK["clock"]}
+        self.assertEqual(self.by(self.rows(receiver_connected=False, service_states=err))["Receiver"],
+                         ("red", "stopped"))
+        started = {"receiver": {"state": "started", "text": "", "error": None}, "clock": SVC_OK["clock"]}
+        self.assertEqual(self.by(self.rows(service_states=started))["Receiver"],
+                         ("green", "connected · started by this window"))
+        bad = {"receiver": SVC_OK["receiver"], "clock": {"state": "error", "text": "clock server: not answering",
+                                                         "error": "..."}}
+        self.assertEqual(self.by(self.rows(service_states=bad))["Clock server"], ("red", "not answering"))
+        found = {"receiver": SVC_OK["receiver"], "clock": {"state": "found", "text": "", "error": None}}
+        self.assertEqual(self.by(self.rows(service_states=found))["Clock server"], ("green", "already running"))
+        self.assertEqual(self.by(self.rows(service_states={}))["Clock server"][0], "grey")
+
+    def test_camera_rows(self):
+        d = self.by(self.rows(cameras=[cam(1, "1", age=7.0, fps=0.0), cam(2, "2", age=None, fps=0.0,
+                                                                         error="no frames from sat_cam2")]))
+        self.assertEqual(d["Camera 1"], ("orange", "sat1 · no frames for 7 s"))
+        self.assertEqual(d["Camera 2"], ("orange", "sat2 · no frames from sat_cam2"))
+        # several cameras: a frame 4 s old already counts as missing (3 s), one camera tolerates 5 s
+        self.assertEqual(self.by(self.rows(cameras=[cam(1, "1", age=4.0), cam(2, "2")]))["Camera 1"][0], "orange")
+        self.assertEqual(self.by(self.rows(cameras=[cam(1, "1", age=4.0)]))["Camera 1"][0], "green")
+        d = self.by(self.rows(cameras=[cam(1, "1", age=7.0)], camera_on=False))
+        self.assertEqual(d["Camera 1"], ("orange", "sat1 · no frames for 7 s (camera off)"))
+        d = self.by(self.rows(receiver_connected=False))
+        self.assertEqual(d["Camera 1"], ("grey", "sat4103305000 · waiting for the receiver"))
+
+    def test_camera_rows_with_preview_off(self):
+        off = [cam(1, "1", measured=False), cam(2, "2", measured=False)]
+        self.assertEqual(self.by(self.rows(cameras=off))["Camera 1"], ("green", "sat1 · on · preview off"))
+        self.assertEqual(self.by(self.rows(cameras=off, camera_on=False))["Camera 2"], ("orange", "sat2 · off"))
+        self.assertEqual(self.by(self.rows(cameras=off, camera_on=None))["Camera 2"][0], "grey")
+
+    def test_recording_rows(self):
+        d = self.by(self.rows(recording=True, elapsed_s=83, rate_bps=3.2e6, stalled_s=0.5))
+        self.assertEqual(d["Recording"], ("green", "00:01:23 · 3.2 MB/s"))
+        d = self.by(self.rows(recording=True, elapsed_s=83, rate_bps=0.0, stalled_s=4.0))
+        self.assertEqual(d["Recording"], ("orange", "00:01:23 · 0 kB/s · file not growing"))
+        self.assertEqual(self.by(self.rows(busy="starting"))["Recording"], ("orange", "starting…"))
+        self.assertEqual(self.by(self.rows(busy="stopping", recording=True))["Recording"],
+                         ("orange", "stopping · converting video"))
+
+    def test_extra_rows(self):
+        rows = self.rows(notice=("orange", "restart it"), settings_warning="could not save",
+                         result=("green", "Saved: 952 frames"))
+        self.assertEqual(rows[-3:], [("Notice", "orange", "restart it"), ("Settings", "orange", "not saved (see Details)"),
+                                     ("Last recording", "green", "Saved: 952 frames")])
+
+    def test_overall_status(self):
+        rows = self.rows(receiver_connected=False)
+        self.assertEqual(wl.overall_status(rows, False), ("red", "Receiver: not reachable"))
+        self.assertEqual(wl.overall_status(self.rows(), True), ("green", "Recording — all good"))
+        self.assertEqual(wl.overall_status(rows, True, "starting"), ("orange", "Starting recording…"))
+        self.assertEqual(wl.overall_status(rows, True, "stopping")[0], "orange")
+        # an old "Saved ..." result in orange must not become the headline problem
+        rows = self.rows(result=("orange", "Saved: NOT synced"))
+        self.assertEqual(wl.overall_status(rows, False), ("green", "All good — ready to record"))
+
+    def test_detail_items(self):
+        err = {"receiver": {"state": "error", "text": "receiver: stopped", "error": "receiver exited 1: boom"},
+               "clock": SVC_OK["clock"]}
+        p = panel(receiver_connected=False, service_states=err, receiver_error="ServiceError: refused",
+                  clock={"ok": False, "reachable": False, "error": "clock log unreachable: timeout"},
+                  settings_warning="could not save x")
+        rows = wl.status_rows(p)
+        lines = wl.sp.detail_lines(wl.detail_items(p), rows)
+        self.assertEqual(lines, ["Settings: could not save x", "Receiver: receiver exited 1: boom",
+                                 "Receiver: ServiceError: refused", "Clock log: clock log unreachable: timeout"])
+        self.assertEqual(wl.sp.detail_lines(wl.detail_items(panel()), self.rows()), [])
+
+    def test_details_open_default_closed(self):
+        self.assertIs(wl.DEFAULTS["details_open"], False)
+
+
 if __name__ == "__main__":
     unittest.main()
 

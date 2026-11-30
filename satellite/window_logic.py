@@ -20,6 +20,8 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import clock_logger  # noqa: E402
+import preview_logic as _pl  # noqa: E402
+import status_panel_logic as sp  # noqa: E402
 
 SETTINGS_PATH = _HERE / "configs" / "window.local.json"
 DEFAULT_CERTS = _HERE / "certs"
@@ -42,6 +44,7 @@ DEFAULTS = {
     "clock_server_port": 50050,
     "preview_max_fps": 1,
     "preview_enabled": True,
+    "details_open": False,            # the "Details" section at the bottom of the window is open
 }
 NETWORKS = ("cable", "router")
 NETWORK_NAMES = {"cable": "Cable", "router": "Router (Wi-Fi)"}
@@ -53,7 +56,7 @@ STALE_CLOCK_S = 10.0        # newest clock sample older than this -> orange
 STALL_S = 3.0               # recording file not growing for longer than this -> orange
 ANALOG_TAIL_LINES = 1000    # requested from the satellite (?tail=N): 120 s at 1/s with margin
 PING_TAIL_LINES = 1500      # 120 s at 5/s with margin
-GREEN, ORANGE, RED = "green", "orange", "red"
+GREEN, ORANGE, RED, GREY = sp.GREEN, sp.ORANGE, sp.RED, sp.GREY
 
 
 # ---------------------------------------------------------------- settings
@@ -430,9 +433,7 @@ def fmt_rate(bps: Optional[float]) -> str:
     return "%.1f MB/s" % (bps / 1e6) if bps >= 1e6 else "%.0f kB/s" % (bps / 1e3)
 
 
-def fmt_elapsed(s: float) -> str:
-    s = int(max(0, s))
-    return "%02d:%02d:%02d" % (s // 3600, s % 3600 // 60, s % 60)
+fmt_elapsed = sp.fmt_elapsed
 
 
 def decide_status(s: dict) -> tuple[str, str]:
@@ -529,6 +530,155 @@ def decide_status(s: dict) -> tuple[str, str]:
     else:
         parts.append("idle")
     return level, " · ".join(parts)
+
+
+# ---------------------------------------------------------------- status panel (rows + overall line + details)
+def _service_short(state: Optional[dict]) -> str:
+    """"stopped" from "clock server: stopped" (the part after the service name)."""
+    text = (state or {}).get("text") or ""
+    return text.split(": ", 1)[1] if ": " in text else text
+
+
+def _clock_server_row(state: Optional[dict]) -> tuple[str, str, str]:
+    st = (state or {}).get("state")
+    if st == "started":
+        return "Clock server", GREEN, "started by this window"
+    if st == "found":
+        return "Clock server", GREEN, "already running"
+    if st == "starting":
+        return "Clock server", ORANGE, "starting…"
+    if st == "error":
+        return "Clock server", RED, _service_short(state) or "problem"
+    if st == "off":
+        return "Clock server", GREY, "not running"
+    return "Clock server", GREY, "not checked yet"
+
+
+def _receiver_row(connected: bool, state: Optional[dict], step: Optional[str]) -> tuple[str, str, str]:
+    st = (state or {}).get("state")
+    if connected:
+        return "Receiver", GREEN, "connected" + (" · started by this window" if st == "started" else "")
+    if st == "error":
+        return "Receiver", RED, _service_short(state) or "problem"
+    if step:
+        return "Receiver", ORANGE, step
+    if st == "starting":
+        return "Receiver", ORANGE, "starting…"
+    return "Receiver", RED, "not reachable"
+
+
+def _camera_row(c: dict, multi: bool, connected: bool, camera_on: Optional[bool]) -> tuple[str, str, str]:
+    """One camera: c = {index, serial, fps, age_s, error, measured (False = preview off: no frame rate)}."""
+    label, head = "Camera %d" % c["index"], "sat%s" % c["serial"]
+    if not connected:
+        return label, GREY, "%s · waiting for the receiver" % head
+    if c.get("measured"):
+        limit = _pl.MULTI_NO_FRAMES_S if multi else _pl.NO_FRAMES_S
+        age = c.get("age_s")
+        if age is not None and age <= limit:
+            return label, GREEN, "%s · %.1f frames/s" % (head, c.get("fps") or 0.0)
+        why = c.get("error") or (("no frames for %d s" % round(age)) if age is not None else "no frames yet")
+        if camera_on is False:
+            why += " (camera off)"
+        return label, ORANGE, "%s · %s" % (head, why)
+    if camera_on is True:
+        return label, GREEN, "%s · on · preview off" % head
+    if camera_on is False:
+        return label, ORANGE, "%s · off" % head
+    return label, GREY, "%s · not known yet" % head
+
+
+def _recording_row(s: dict) -> tuple[str, str, str]:
+    busy = s.get("busy")
+    if busy == "starting":
+        return "Recording", ORANGE, "starting…"
+    if busy == "stopping":
+        return "Recording", ORANGE, "stopping · converting video"
+    if s.get("recording"):
+        txt = "%s · %s" % (fmt_elapsed(s.get("elapsed_s") or 0), fmt_rate(s.get("rate_bps")))
+        if (s.get("stalled_s") or 0) > STALL_S:
+            return "Recording", ORANGE, txt + " · file not growing"
+        return "Recording", GREEN, txt
+    return "Recording", GREY, "not recording"
+
+
+def status_rows(s: dict) -> list[tuple[str, str, str]]:
+    """The rows of the laptop window's status panel: [(label, level, text)], levels green/orange/red/grey.
+    Keys of s (all optional): clock (None = not fetched yet, else ClockMonitor.poll() dict); network
+    ('cable'|'router'); satellite_address; receiver_connected; step; service_states {"receiver": ..,
+    "clock": ..} (window_processes.Service.ensure dicts); cameras [{index, serial, fps, age_s, error,
+    measured}] (measured False when the preview is off); camera_on; busy None|'starting'|'stopping';
+    recording; elapsed_s; rate_bps; stalled_s; notice (level, text); settings_warning; result (level, text).
+    Rules: Sync green "±x ms (label)", orange while checking or when the clock log is older than 10 s, red
+    when not synced or the log is unreachable; Network follows the clock log (red = satellite not answering);
+    Receiver green connected / orange being set up / red not reachable; Clock server green found or started,
+    red error; a camera is green with frames arriving, orange without (or off), grey while the receiver is
+    not connected; Recording green (orange when the file stalls 3 s), orange starting/stopping, grey idle."""
+    rows: list[tuple[str, str, str]] = []
+    clock = s.get("clock")
+    if clock is None:
+        rows.append(("Sync", ORANGE, "checking the clock…"))
+    elif not clock.get("ok"):
+        rows.append(("Sync", RED, "NOT synced" if clock.get("reachable") else "clock log unreachable"))
+    else:
+        txt, level = "±%.1f ms" % clock["uncertainty_ms"], GREEN
+        if clock.get("label"):
+            txt += " (%s)" % clock["label"]
+        if clock["age_s"] > STALE_CLOCK_S:
+            level, txt = ORANGE, txt + " · clock log %d s old" % round(clock["age_s"])
+        rows.append(("Sync", level, txt))
+    net = s.get("network")
+    if net:
+        name = NETWORK_NAMES.get(net, net)
+        txt = name + (" · %s" % s["satellite_address"] if s.get("satellite_address") else "")
+        if clock is None:
+            rows.append(("Network", GREY, txt))
+        elif clock.get("reachable"):
+            rows.append(("Network", GREEN, txt))
+        else:
+            rows.append(("Network", RED, txt + " · satellite not answering"))
+    states = s.get("service_states") or {}
+    connected = bool(s.get("receiver_connected"))
+    rows.append(_receiver_row(connected, states.get("receiver"), s.get("step")))
+    rows.append(_clock_server_row(states.get("clock")))
+    cams = s.get("cameras") or []
+    for c in cams:
+        rows.append(_camera_row(c, len(cams) > 1, connected, s.get("camera_on")))
+    rows.append(_recording_row(s))
+    if s.get("notice"):
+        rows.append(("Notice", s["notice"][0], s["notice"][1]))
+    if s.get("settings_warning"):
+        rows.append(("Settings", ORANGE, "not saved (see Details)"))
+    if s.get("result"):
+        rows.append(("Last recording", s["result"][0], s["result"][1]))
+    return rows
+
+
+def overall_status(rows: list, recording: bool, busy: Optional[str] = None) -> tuple[str, str]:
+    """(level, text) of the big line: "Starting recording…" / "Stopping…" while busy, else the first red or
+    orange row as "label: text", else "All good — ready to record" ("Recording — all good" while recording)."""
+    if busy == "starting":
+        return ORANGE, "Starting recording…"
+    if busy == "stopping":
+        return ORANGE, "Stopping… converting the video"
+    problems = [r for r in rows if r[0] != "Last recording"]
+    return sp.overall_line(problems, "Recording — all good" if recording else "All good — ready to record")
+
+
+def detail_items(s: dict) -> list[tuple[str, Optional[str]]]:
+    """(label, message) candidates for the Details section, most important first (see sp.detail_lines)."""
+    items: list = [("Settings", s.get("settings_warning"))]
+    for key, label in (("receiver", "Receiver"), ("clock", "Clock server")):
+        st = (s.get("service_states") or {}).get(key) or {}
+        if st.get("state") == "error":
+            items.append((label, st.get("error")))
+    if not s.get("receiver_connected"):
+        items.append(("Receiver", s.get("receiver_error")))
+    items.append(("Clock log", (s.get("clock") or {}).get("error")))
+    for c in s.get("cameras") or []:
+        if c.get("measured") and c.get("error"):
+            items.append(("Camera %d" % c["index"], c["error"]))
+    return items
 
 
 # ---------------------------------------------------------------- results

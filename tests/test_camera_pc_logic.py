@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "satellite"))
 import camera_pc_logic as cl  # noqa: E402
+import status_panel_logic as sp  # noqa: E402
 
 NOW = 1_000_000_000_000
 
@@ -326,6 +327,11 @@ class CameraNodesTest(unittest.TestCase):
         h264 = {n["name"]: n.get("Source") for n in cfg["nodes"] if n.get("type") == "MEDIA_CONVERTER"}
         self.assertEqual(h264, {"thorcam1_h264": "thorcam1", "thorcam2_h264": "thorcam2"})
 
+    def test_repo_config_opens_no_thalamus_viewer_windows(self):
+        cfg = json.loads(cl.SATELLITE_CONFIG.read_text())
+        views = {n["name"]: n.get("View") for n in cfg["nodes"] if n.get("type") == "THORCAM"}
+        self.assertEqual(views, {"thorcam1": False, "thorcam2": False})
+
     def test_cameras_on(self):
         self.assertIs(cl.cameras_on({"a": True, "b": True}), True)
         self.assertIs(cl.cameras_on({"a": True, "b": False}), False)
@@ -333,3 +339,178 @@ class CameraNodesTest(unittest.TestCase):
         self.assertIsNone(cl.cameras_on({"a": True, "b": None}))
         self.assertIsNone(cl.cameras_on({}))
         self.assertEqual(cl.camera_lines(["a", "b"], {"a": True}), ["camera node a: running", "camera node b: not known yet"])
+
+
+NOW_NS = 5_000_000_000_000
+
+
+def lap(label, addr, answering, short):
+    return {"label": label, "address": addr, "answering": answering, "short": short, "text": "x"}
+
+
+UP = {"state": "found", "text": "", "error": None}
+STARTED = {"state": "started", "text": "", "error": None}
+
+
+class StatusRowsTests(unittest.TestCase):
+    def rows(self, **kw):
+        a = dict(thalamus=UP, logger=STARTED, nodes=["thorcam1", "thorcam2"],
+                 camera_states={"thorcam1": True, "thorcam2": True}, connected=True,
+                 laptops=[lap("cable", "192.168.50.20", True, "answering · 1.2 ms")],
+                 settings={"laptop_address_cable": "192.168.50.20", "laptop_address_router": ""},
+                 addresses=[("enp3s0", ["192.168.50.10/24"]), ("wlp2s0", ["10.102.204.48/24"])],
+                 fps={"thorcam1": 15.0, "thorcam2": 14.9})
+        a.update(kw)
+        return cl.status_rows(**a)
+
+    def test_all_good(self):
+        rows = self.rows()
+        self.assertEqual([r[0] for r in rows], ["Camera Thalamus", "Camera 1", "Camera 2", "Clock logger",
+                                                 "Laptop (cable)", "This computer"])
+        self.assertTrue(all(r[1] == "green" for r in rows), rows)
+        self.assertEqual(rows[1][2], "thorcam1 · running · 15.0 frames/s")
+        self.assertEqual(rows[3][2], "running · started by this window")
+        self.assertEqual(rows[4][2], "192.168.50.20 · answering · 1.2 ms")
+        self.assertEqual(rows[5][2], "cable 192.168.50.10 · Wi-Fi 10.102.204.48")
+        self.assertEqual(cl.overall_status(rows, 2), ("green", "All good — cameras on, laptop answering"))
+        self.assertEqual(cl.overall_status(rows, 1)[1], "All good — camera on, laptop answering")
+
+    def test_camera_rules(self):
+        rows = self.rows(camera_states={"thorcam1": False, "thorcam2": True}, gaps={"thorcam2": 7.2},
+                         fps={"thorcam1": 15.0})
+        self.assertEqual(rows[1], ("Camera 1", "orange", "thorcam1 · off"))
+        self.assertEqual(rows[2], ("Camera 2", "orange", "thorcam2 · running · no frames for 7 s"))
+        self.assertEqual(cl.overall_status(rows)[0], "orange")
+        self.assertEqual(cl.overall_status(rows)[1], "Camera 1: thorcam1 · off")
+        rows = self.rows(camera_states={"thorcam1": None, "thorcam2": True}, fps={})
+        self.assertEqual(rows[1][1:], ("orange", "thorcam1 · node not found yet (retrying)"))
+        self.assertEqual(rows[2][1:], ("green", "thorcam2 · running"))          # preview off: no frame rate
+        rows = self.rows(connected=False, camera_states={})
+        self.assertEqual([r[1] for r in rows[1:3]], ["grey", "grey"])
+        self.assertEqual(rows[0][1:], ("orange", "running · connecting…"))
+
+    def test_thalamus_and_logger_rules(self):
+        err = {"state": "error", "text": "", "error": "boom"}
+        rows = self.rows(thalamus=err, connected=False, camera_states={})
+        self.assertEqual(rows[0], ("Camera Thalamus", "red", "problem (see Details)"))
+        self.assertEqual(cl.overall_status(rows)[1], "Camera Thalamus: problem (see Details)")
+        self.assertEqual(self.rows(thalamus={"state": "starting", "text": "", "error": None}, connected=False,
+                                   camera_states={})[0][1:], ("orange", "starting…"))
+        self.assertEqual(self.rows(thalamus={"state": "started", "text": "", "error": None})[0][2],
+                         "running · started by this window")
+        self.assertEqual(self.rows(logger=err)[3][1], "red")
+        self.assertEqual(self.rows(logger={"state": "starting", "text": "", "error": None})[3][1], "orange")
+
+    def test_laptop_rules(self):
+        two = [lap("cable", "192.168.50.20", True, "answering · 1.2 ms"),
+               lap("router", "192.168.1.50", False, "no answer for 40 s")]
+        rows = self.rows(laptops=two)
+        self.assertEqual(rows[5], ("Laptop (router)", "orange", "192.168.1.50 · no answer for 40 s"))
+        none = [lap("cable", "192.168.50.20", False, "no answer for 40 s")]
+        rows = self.rows(laptops=none)
+        self.assertEqual(rows[4][1], "red")
+        self.assertEqual(cl.overall_status(rows)[1], "Laptop (cable): 192.168.50.20 · no answer for 40 s")
+        outside = [lap("laptop", "(logger started outside this window)", True, "answering · 3.0 ms")]
+        self.assertEqual(self.rows(laptops=outside)[4][2], "started outside this window · answering · 3.0 ms")
+        pending = self.rows(laptops=[])                 # configured, not polled yet
+        self.assertEqual(pending[4], ("Laptop (cable)", "grey", "192.168.50.20 · waiting for the first clock-log reading"))
+        self.assertEqual(cl.overall_status(pending)[0], "green")      # grey rows never decide
+        nothing = self.rows(laptops=[], settings={"laptop_address_cable": "", "laptop_address_router": ""})
+        self.assertIn(("Laptop", "red", "no address set (Settings…)"), nothing)
+        self.assertEqual(nothing[3], ("Clock logger", "grey", "not started (no laptop address)"))
+
+    def test_router_row_only_when_set(self):
+        s = {"laptop_address_cable": "192.168.50.20", "laptop_address_router": "192.168.1.50"}
+        self.assertEqual([lab for lab, _a in cl.laptop_servers(s)], ["cable", "router"])
+        rows = self.rows(laptops=[lap("cable", "192.168.50.20", True, "answering · 1 ms")])
+        self.assertFalse([r for r in rows if "router" in r[0]])
+
+    def test_this_computer_and_extras(self):
+        rows = self.rows(addresses=[])
+        self.assertEqual(rows[-1], ("This computer", "orange", "no IPv4 address found"))
+        rows = self.rows(note="restart the clock logger yourself", settings_warning="could not save x")
+        self.assertIn(("Note", "orange", "restart the clock logger yourself"), rows)
+        self.assertIn(("Settings", "orange", "not saved (see Details)"), rows)
+
+    def test_addresses_compact_and_iface_kind(self):
+        self.assertEqual(cl.iface_kind("enp3s0"), "cable")
+        self.assertEqual(cl.iface_kind("eth0"), "cable")
+        self.assertEqual(cl.iface_kind("wlp2s0"), "Wi-Fi")
+        self.assertEqual(cl.iface_kind("docker0"), "docker0")
+        self.assertEqual(cl.addresses_compact([("enp3s0", ["1.2.3.4/24", "5.6.7.8/16"])]), "cable 1.2.3.4, 5.6.7.8")
+        self.assertEqual(cl.addresses_compact([]), "")
+
+    def test_laptop_state_short_and_address(self):
+        row = {"t1_ns": NOW_NS - 3_000_000_000, "t4_ns": NOW_NS - 2_000_000_000, "rtt_ms": 1.24}
+        st = cl.laptop_state("cable", "1.2.3.4", row, NOW_NS)
+        self.assertEqual((st["address"], st["short"]), ("1.2.3.4", "answering · 1.2 ms"))
+        self.assertEqual(cl.laptop_state("cable", "a", row, NOW_NS + 40_000_000_000)["short"], "no answer for 42 s")
+        self.assertEqual(cl.laptop_state("cable", "a", None, NOW_NS)["short"], "no ping recorded yet")
+        self.assertEqual(cl.laptop_state("cable", "a", None, NOW_NS, error="x")["short"], "clock log not readable")
+
+    def test_no_frames_gap_matches_warning(self):
+        self.assertEqual(cl.no_frames_gap(True, True, 7.4, 0), 7.4)
+        self.assertIsNone(cl.no_frames_gap(True, True, 3.0, 0))
+        self.assertIsNone(cl.no_frames_gap(False, True, 20.0, 0))
+        self.assertIsNone(cl.no_frames_gap(True, False, 20.0, 0))
+        self.assertEqual(cl.no_frames_gap(True, True, None, 5.0), 5.0)
+
+    def test_detail_items_dedupe_against_rows(self):
+        err = {"state": "error", "text": "", "error": "camera Thalamus did not answer within 60 s (log: /x)"}
+        rows = self.rows(thalamus=err)
+        lines = sp.detail_lines(cl.detail_items(err, STARTED, "Thalamus has no node 'thorcam2' yet", None,
+                                                "could not save s"), rows)
+        self.assertEqual(lines, ["Camera Thalamus: camera Thalamus did not answer within 60 s (log: /x)",
+                                 "Cameras: Thalamus has no node 'thorcam2' yet", "Settings: could not save s"])
+
+    def test_default_details_closed(self):
+        self.assertIs(cl.DEFAULT_SETTINGS["details_open"], False)
+
+
+class HideViewersTest(unittest.TestCase):
+    """The satellite window switches Thalamus's own viewer windows off, once per connection, in the supervise worker."""
+
+    def test_view_false_once_per_connection(self):
+        import camera_pc_window as w
+        import window_processes as wp
+        calls = []
+
+        class FakeControl:
+            def __init__(self, *a):
+                self.connected = False
+                self.nodes = {"thorcam1": {"Running": True, "View": True}, "thorcam2": {"Running": True, "View": True}}
+
+            def connect(self):
+                self.connected = True
+
+            def close(self):
+                self.connected = False
+
+            def get_node(self, name):
+                return self.nodes.get(name)
+
+            def set_node_property(self, name, key, value):
+                calls.append((name, key, value))
+
+        tmp = Path(tempfile.mkdtemp())
+        ctrl = w.Controller(dict(cl.DEFAULT_SETTINGS), tmp / "s.json", make_control=FakeControl)
+        ctrl.camera_nodes = ["thorcam1", "thorcam2"]
+        ctrl.thal_svc = wp.Service("camera Thalamus", lambda: True, None, enabled=False)
+        ctrl.logger_svc = wp.Service("clock logger", lambda: True, None, enabled=False)
+        ctrl._supervise()
+        ctrl._supervise()
+        self.assertEqual(calls, [("thorcam1", "View", False), ("thorcam2", "View", False)])
+        ctrl.control.close()                      # connection lost: the next connect hides the viewers again
+        ctrl._supervise()
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(c[1:] == ("View", False) for c in calls))
+
+
+class KeepLaptopRowsTest(unittest.TestCase):
+    def test_stale_unconfigured_labels_hidden(self):
+        rows = [{"label": "cable", "answering": True}, {"label": "laptop", "answering": False},
+                {"label": "router", "answering": False}, {"label": "old", "answering": True}]
+        got = [r["label"] for r in cl.keep_laptop_rows(rows, {"cable"})]
+        self.assertEqual(got, ["cable", "old"])
+        got = [r["label"] for r in cl.keep_laptop_rows([{"label": "cable", "answering": False}], {"cable"})]
+        self.assertEqual(got, ["cable"])     # a configured laptop that is silent stays visible (it is a problem)

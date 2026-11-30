@@ -14,9 +14,14 @@ from pathlib import Path
 from typing import Optional
 
 _HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import status_panel_logic as sp  # noqa: E402
+
 SETTINGS_PATH = _HERE / "configs" / "camera_pc.local.json"
 LOGS_DIR = _HERE / "logs"
-GREEN, ORANGE, RED = "green", "orange", "red"
+GREEN, ORANGE, RED, GREY = sp.GREEN, sp.ORANGE, sp.RED, sp.GREY
 
 DEFAULT_SETTINGS = {
     "laptop_address_cable": "192.168.50.20",
@@ -29,6 +34,7 @@ DEFAULT_SETTINGS = {
     "show_thalamus_window": False,
     "preview_enabled": True,         # pictures of the cameras inside the window ("Preview: on/off" button)
     "preview_max_fps": 1,            # keyframes decoded per second per camera (0 = no pictures at all)
+    "details_open": False,           # the "Details" section at the bottom of the window is open
 }
 LABELS = ("cable", "router")        # clock-logger labels, one per laptop address setting
 PREVIEW_WIDTH = 480                 # picture width in px (one picture per camera, side by side)
@@ -97,6 +103,13 @@ def labels_to_poll(configured: list[tuple[str, str]], served: list[str]) -> list
     known = {lab for lab, _ in configured}
     out += [(lab, "(logger started outside this window)") for lab in served if lab not in known]
     return out
+
+
+def keep_laptop_rows(laptops: list[dict], configured_labels: set) -> list[dict]:
+    """Rows to show: every configured laptop address, plus a label the logger serves but this window's settings do
+    not name ONLY while it answers. The clock log keeps a day's files, so an earlier logger's names (e.g. "laptop"
+    started by hand, an old "router") would otherwise show as stale orange rows (2026-11-30)."""
+    return [l for l in laptops if l.get("label") in configured_labels or l.get("answering")]
 
 
 # ---------------------------------------------------------------- child command lines
@@ -175,18 +188,22 @@ def parse_ping_tail(csv_text: str) -> Optional[dict]:
 
 def laptop_state(label: str, address: str, row: Optional[dict], now_mono_ns: int,
                  error: Optional[str] = None, max_age_s: float = ANSWER_MAX_AGE_S) -> dict:
-    """{label, answering (bool), text}. row: parse_ping_tail result; now_mono_ns: this computer's
-    time.monotonic_ns() (the logger stamps rows with the same clock)."""
+    """{label, address, answering (bool), text, short}. row: parse_ping_tail result; now_mono_ns: this
+    computer's time.monotonic_ns() (the logger stamps rows with the same clock).  `short` is the value for
+    the status panel ("answering · 1.2 ms", "no answer for 40 s", ...)."""
     name = "laptop (%s) %s" % (label, address)
+    out = {"label": label, "address": address}
     if error is not None:
-        return {"label": label, "answering": False, "text": "%s: clock log not readable (%s)" % (name, error)}
+        return {**out, "answering": False, "text": "%s: clock log not readable (%s)" % (name, error),
+                "short": "clock log not readable"}
     if row is None:
-        return {"label": label, "answering": False, "text": "%s: no ping recorded yet" % name}
+        return {**out, "answering": False, "text": "%s: no ping recorded yet" % name, "short": "no ping recorded yet"}
     age = max(0.0, (now_mono_ns - row["t4_ns"]) / 1e9)
     if age <= max_age_s:
-        return {"label": label, "answering": True,
-                "text": "%s: answering, round trip %.1f ms" % (name, row["rtt_ms"])}
-    return {"label": label, "answering": False, "text": "%s: no answer for %.0f s" % (name, age)}
+        return {**out, "answering": True, "text": "%s: answering, round trip %.1f ms" % (name, row["rtt_ms"]),
+                "short": "answering · %.1f ms" % row["rtt_ms"]}
+    return {**out, "answering": False, "text": "%s: no answer for %.0f s" % (name, age),
+            "short": "no answer for %.0f s" % age}
 
 
 # ---------------------------------------------------------------- cameras
@@ -278,17 +295,22 @@ def preview_caption(camera: str, fps: float, frame_age_s: Optional[float], error
     return "%s · no frames for %.0f s" % (camera, frame_age_s)
 
 
+def no_frames_gap(running: Optional[bool], preview_on: bool, frame_age_s: Optional[float],
+                  waiting_s: float, limit_s: float = NO_FRAMES_WARN_S) -> Optional[float]:
+    """Seconds without frames when previews are on, the camera is Running and the gap exceeds limit_s, else None."""
+    if not preview_on or not running:
+        return None
+    gap = frame_age_s if frame_age_s is not None else waiting_s
+    return gap if gap > limit_s else None
+
+
 def no_frames_warning(camera: str, running: Optional[bool], preview_on: bool, frame_age_s: Optional[float],
                       waiting_s: float, limit_s: float = NO_FRAMES_WARN_S) -> Optional[str]:
     """"thorcam1: no frames for 7 s" when previews are on, the camera is Running and no frame came for more
     than limit_s; else None. frame_age_s: seconds since the newest frame (None = none yet, then waiting_s,
     the time the camera has been Running with the preview on, is used)."""
-    if not preview_on or not running:
-        return None
-    gap = frame_age_s if frame_age_s is not None else waiting_s
-    if gap > limit_s:
-        return "%s: no frames for %.0f s" % (camera, gap)
-    return None
+    gap = no_frames_gap(running, preview_on, frame_age_s, waiting_s, limit_s)
+    return None if gap is None else "%s: no frames for %.0f s" % (camera, gap)
 
 
 def with_frame_warnings(level: str, text: str, warnings: list[str]) -> tuple[str, str]:
@@ -296,3 +318,116 @@ def with_frame_warnings(level: str, text: str, warnings: list[str]) -> tuple[str
     if warnings and level == GREEN:
         return ORANGE, "; ".join(warnings)
     return level, text
+
+
+# ---------------------------------------------------------------- status panel (rows + overall line + details)
+def iface_kind(name: str) -> str:
+    """"Wi-Fi" for wl*/wlan*, "cable" for en*/eth*, else the interface name itself."""
+    if name.startswith("wl"):
+        return "Wi-Fi"
+    if name.startswith(("en", "eth")):
+        return "cable"
+    return name
+
+
+def addresses_compact(addrs: list[tuple[str, list[str]]]) -> str:
+    """"cable 192.168.50.10 · Wi-Fi 10.102.204.48" from local_addresses(); "" when there is none."""
+    return " · ".join("%s %s" % (iface_kind(i), ", ".join(a.split("/")[0] for a in lst)) for i, lst in addrs)
+
+
+def _thalamus_row(state: dict, connected: bool) -> tuple[str, str, str]:
+    st = (state or {}).get("state")
+    if st in ("found", "started"):
+        where = " · started by this window" if st == "started" else ""
+        if connected:
+            return "Camera Thalamus", GREEN, "running" + where
+        return "Camera Thalamus", ORANGE, "running · connecting…"
+    if st == "error":
+        return "Camera Thalamus", RED, "problem (see Details)"
+    if st == "off":
+        return "Camera Thalamus", ORANGE, "not running"
+    return "Camera Thalamus", ORANGE, "starting…"
+
+
+def _logger_row(state: dict, has_servers: bool) -> tuple[str, str, str]:
+    st = (state or {}).get("state")
+    if not has_servers:
+        return "Clock logger", GREY, "not started (no laptop address)"
+    if st in ("found", "started"):
+        return "Clock logger", GREEN, "running" + (" · started by this window" if st == "started" else "")
+    if st == "error":
+        return "Clock logger", RED, "problem (see Details)"
+    if st == "off":
+        return "Clock logger", ORANGE, "not running"
+    return "Clock logger", ORANGE, "starting…"
+
+
+def status_rows(thalamus: dict, logger: dict, nodes: list[str], camera_states: dict, connected: bool,
+                laptops: list[dict], settings: dict, addresses: list, fps: Optional[dict] = None,
+                gaps: Optional[dict] = None, note: Optional[str] = None,
+                settings_warning: Optional[str] = None) -> list[tuple[str, str, str]]:
+    """Rows [(label, level, text)] of the satellite window's status panel.
+    thalamus/logger: window_processes.Service.ensure dicts; nodes: camera nodes; camera_states: node ->
+    True/False/None; connected: control connection up; laptops: laptop_state dicts; fps: node -> frames/s for
+    cameras whose preview shows frames; gaps: node -> seconds without frames (no_frames_gap) for cameras that
+    stall; addresses: local_addresses().
+    Rules: Camera Thalamus green running, orange starting/connecting, red error; a camera is green running
+    (with its frame rate), orange off or without frames, grey while Thalamus is not connected; Clock logger
+    green running, orange starting, red error, grey with no laptop address; a laptop is green answering,
+    red not answering when none answers, orange when another one does; This computer green with addresses,
+    orange without."""
+    fps, gaps = fps or {}, gaps or {}
+    rows = [_thalamus_row(thalamus, connected)]
+    for i, n in enumerate(nodes, 1):
+        label, on = "Camera %d" % i, camera_states.get(n)
+        if not connected:
+            rows.append((label, GREY, "%s · waiting for Thalamus" % n))
+        elif on is None:
+            rows.append((label, ORANGE, "%s · node not found yet (retrying)" % n))
+        elif not on:
+            rows.append((label, ORANGE, "%s · off" % n))
+        elif n in gaps:
+            rows.append((label, ORANGE, "%s · running · no frames for %.0f s" % (n, gaps[n])))
+        elif n in fps:
+            rows.append((label, GREEN, "%s · running · %.1f frames/s" % (n, fps[n])))
+        else:
+            rows.append((label, GREEN, "%s · running" % n))
+    servers = laptop_servers(settings)
+    rows.append(_logger_row(logger, bool(servers)))
+    if not servers:
+        rows.append(("Laptop", RED, "no address set (Settings…)"))
+    answering = any(l["answering"] for l in laptops)
+    logger_up = (logger or {}).get("state") in ("found", "started")
+    for l in laptops or [{"label": lab, "address": addr, "answering": False, "short": "waiting for the first clock-log reading",
+                          "pending": True} for lab, addr in servers]:
+        addr = l.get("address") or ""
+        where = "started outside this window" if addr.startswith("(") else addr
+        text = " · ".join(p for p in (where, l["short"]) if p)
+        if l["answering"]:
+            level = GREEN
+        elif l.get("pending") or not logger_up:
+            level = GREY if l.get("pending") else ORANGE
+        else:
+            level = ORANGE if answering else RED
+        rows.append(("Laptop (%s)" % l["label"], level, text))
+    compact = addresses_compact(addresses)
+    rows.append(("This computer", GREEN if compact else ORANGE, compact or "no IPv4 address found"))
+    if note:
+        rows.append(("Note", ORANGE, note))
+    if settings_warning:
+        rows.append(("Settings", ORANGE, "not saved (see Details)"))
+    return rows
+
+
+def overall_status(rows: list, n_cameras: int = 1) -> tuple[str, str]:
+    """(level, text) of the big line: the first red or orange row as "label: text", else
+    "All good — cameras on, laptop answering"."""
+    return sp.overall_line(rows, "All good — %s on, laptop answering" % ("cameras" if n_cameras > 1 else "camera"))
+
+
+def detail_items(thalamus: dict, logger: dict, control_error: Optional[str], clock_error: Optional[str],
+                 settings_warning: Optional[str]) -> list[tuple[str, Optional[str]]]:
+    """(label, message) candidates for the Details section (see sp.detail_lines): errors, most important first."""
+    return [("Camera Thalamus", (thalamus or {}).get("error")), ("Cameras", control_error),
+            ("Clock logger", (logger or {}).get("error")), ("Clock log", clock_error),
+            ("Settings", settings_warning)]
