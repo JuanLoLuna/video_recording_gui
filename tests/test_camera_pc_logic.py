@@ -197,3 +197,71 @@ class ServedLabelsTest(unittest.TestCase):
         self.assertEqual(got[1][0], "laptop")
         self.assertIn("outside", got[1][1])
         self.assertEqual(cl.labels_to_poll([], []), [])
+
+
+class LoggerSwapTest(unittest.TestCase):
+    """2026-11-30: after Settings saved the router address, the clock logger kept running with --server cable
+    only: the supervise worker restarted the stopped old logger before the new one was swapped in."""
+
+    def test_settings_swap_starts_new_command_and_never_restarts_old(self):
+        import threading
+        import time as _t
+        import camera_pc_window as w
+        import window_processes as wp
+
+        listening = {"on": True}
+        started = []
+
+        class FakeProc:
+            def __init__(self, argv):
+                self.argv, self.rc = argv, None
+                started.append(argv)
+                listening["on"] = True
+
+            def poll(self):
+                return self.rc
+
+            def terminate(self):
+                self.rc = 0
+                listening["on"] = False
+
+            def wait(self, t=None):
+                _t.sleep(0.3)      # a real process takes a moment to exit: the window of the race
+                return self.rc
+
+            def kill(self):
+                self.terminate()
+
+        class FakeControl:
+            connected = False
+
+            def __init__(self, *a):
+                pass
+
+        tmp = Path(tempfile.mkdtemp())
+        s = dict(cl.DEFAULT_SETTINGS)
+        ctrl = w.Controller(s, tmp / "s.json", make_control=FakeControl)
+        ctrl.thal_svc = wp.Service("camera Thalamus", lambda: False, None, enabled=False)
+        old = wp.ManagedProcess("clock logger", ["logger", "--server", "cable=x"], tmp, tmp / "l.log",
+                                popen=lambda argv, **k: FakeProc(argv))
+        old.start(0.0)
+        ctrl.logger_svc = wp.Service("clock logger", lambda: listening["on"], old)
+        ctrl.states["logger"] = {"state": "started", "text": "", "error": None}
+        new_cmd = ["logger", "--server", "cable=x", "--server", "router=y"]
+        ctrl._logger_proc = lambda: wp.ManagedProcess("clock logger", new_cmd, tmp, tmp / "l.log",
+                                                      popen=lambda argv, **k: FakeProc(argv))
+        stop = threading.Event()
+
+        def hammer():          # the supervise worker, polling as fast as it can
+            while not stop.is_set():
+                ctrl.logger_svc.ensure(_t.monotonic() + 1000)   # old's restart limit long passed
+        th = threading.Thread(target=hammer, daemon=True)
+        th.start()
+        ctrl.apply_settings("x", "y")
+        deadline = _t.time() + 5
+        while _t.time() < deadline and started[-1] != new_cmd:
+            _t.sleep(0.01)
+        stop.set()
+        th.join(2)
+        self.assertEqual(started[-1], new_cmd)
+        self.assertEqual(started.count(["logger", "--server", "cable=x"]), 1)   # the old one never came back

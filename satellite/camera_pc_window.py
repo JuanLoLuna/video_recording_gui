@@ -96,6 +96,7 @@ class Controller:
             cl.LOGS_DIR / "camera_thalamus.log", env=cl.thalamus_env(s, py))
         self.thal_svc = wp.Service("camera Thalamus", lambda: wp.port_open("127.0.0.1", port), thal)
         proc = self._logger_proc()
+        self.svc_lock = threading.Lock()
         self.logger_svc = wp.Service("clock logger", lambda: wp.port_open("127.0.0.1", cport), proc,
                                      enabled=proc is not None)
 
@@ -161,7 +162,8 @@ class Controller:
 
     def _supervise(self):
         now = time.monotonic()
-        states = {"thalamus": self.thal_svc.ensure(now), "logger": self.logger_svc.ensure(now)}
+        with self.svc_lock:   # never while Settings is swapping the clock logger (see apply_settings)
+            states = {"thalamus": self.thal_svc.ensure(now), "logger": self.logger_svc.ensure(now)}
         out = {"states": states, "connected": False, "camera_on": None, "error": None, "step": None}
         if states["thalamus"]["state"] not in ("found", "started"):
             return out
@@ -231,11 +233,15 @@ class Controller:
             old = svc.proc
 
             def restart():
-                if old is not None:
-                    old.stop()
-                svc.proc = self._logger_proc()      # new command line; t_start None: starts at the next poll
-                svc.enabled = svc.proc is not None
-                svc.last_error = None
+                # Swap in the new logger BEFORE stopping the old one, under the lock the supervise worker also
+                # takes: otherwise supervise could see the old one die and restart it with the OLD command line
+                # (2026-11-30: router address saved, logger kept running with --server cable only).
+                with self.svc_lock:
+                    svc.proc = self._logger_proc()  # new command line; t_start None: starts at the next poll
+                    svc.enabled = svc.proc is not None
+                    svc.last_error = None
+                    if old is not None:
+                        old.stop()
                 return {"note": None}
             self._spawn("restart", restart)
             self.last_poll = -1e9
