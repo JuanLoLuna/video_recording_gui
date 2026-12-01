@@ -572,7 +572,7 @@ class CalibrationWindow(SetupTaskMixin, QDialog):
         # ROI, ...) could never be noticed, so such a calibration is not saved.
         if not fingerprint or fingerprint.get("Width") is None or fingerprint.get("Height") is None:
             self.save_error.setText("Cannot save: the camera's settings cannot be read right now. "
-                                    "Start Preview in the main window, then press Save again.")
+                                    "Start preview in the main window, then press Save again.")
             return
         if fingerprint["Width"] != w or fingerprint["Height"] != h:
             self.save_error.setText("Cannot save: the camera's resolution changed during calibration. "

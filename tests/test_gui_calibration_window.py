@@ -260,12 +260,12 @@ class CalibrationWindowTests(unittest.TestCase):
         real = controller.get_sensor_fingerprint
         controller.get_sensor_fingerprint = lambda: None   # Preview stopped / camera recovering
         cw._save(loose=not cw._result.passed)
-        self.assertIn("Start Preview", cw.save_error.text())
+        self.assertIn("Start preview", cw.save_error.text())
         self.assertIs(cw.stack.currentWidget(), cw.page_result)
         self.assertEqual(self.saved_records(window), [])
         controller.get_sensor_fingerprint = lambda: dict(real(), Width=None)
         cw._save(loose=not cw._result.passed)
-        self.assertIn("Start Preview", cw.save_error.text())
+        self.assertIn("Start preview", cw.save_error.text())
         controller.get_sensor_fingerprint = lambda: dict(real(), Width=1440)
         cw._save(loose=not cw._result.passed)
         self.assertIn("resolution changed", cw.save_error.text())
