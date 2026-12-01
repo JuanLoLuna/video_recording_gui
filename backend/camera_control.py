@@ -2505,6 +2505,8 @@ class CameraController:
         Any recorded frame whose system_time is <= this window end
         will be logged with sync_pulse=True and this label.
         """
+        # The GUI no longer calls this (only the heartbeat process opens the DAQ); kept so the
+        # sync_label metadata column keeps working. Without a call it stays at its empty value.
         now = time.time()
         end_time = now + float(width_s)
 

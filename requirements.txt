@@ -7,7 +7,7 @@ pandas>=2.2
 sounddevice>=0.5
 soundfile>=0.12
 pyserial>=3.5   # Raspberry Pi camera trigger (backend/pi_trigger_client.py)
-nidaqmx>=1.0; platform_system == "Windows"
+nidaqmx>=1.0; platform_system == "Windows"   # for heartbeat.py, which the GUI starts with this same Python by default ("Python (needs nidaqmx)" setting); the GUI itself never imports it
 
 # Manually install PySpin
 # NI-DAQmx Python also requires the NI-DAQmx driver/runtime from National Instruments.

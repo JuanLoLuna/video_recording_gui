@@ -105,6 +105,18 @@ class MainWindowCameraTests(unittest.TestCase):
         window.on_preview_clicked()
         self.assertEqual(window.state, AppState.CAMERA_DETECTED)
 
+    # ------------------------------------------------------------- no DAQ in the GUI
+    def test_gui_has_no_sync_button_or_daq_and_never_imports_nidaqmx(self):
+        import sys
+        window = self.window(FIREFLY)
+        for name in ("sync_button", "sync_label", "daq", "pulse_manager", "daq_line_combo",
+                     "scan_daq_button", "connect_daq_button", "manual_sync_count",
+                     "on_sync_pulse_clicked", "on_scan_daq_clicked", "on_connect_daq_clicked"):
+            self.assertFalse(hasattr(window, name), name)
+        self.assertNotIn("nidaqmx", sys.modules)
+        self.assertNotIn("backend.ni_control", sys.modules)
+        self.assertNotIn("backend.pulse_manager", sys.modules)
+
     # ---------------------------------------------------------------- detect
     def test_one_camera_keeps_the_legacy_detect_message_and_layout(self):
         window = self.window(FIREFLY)

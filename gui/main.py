@@ -1,4 +1,3 @@
-import atexit
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -58,14 +57,6 @@ from backend.camera_registry import (
     parse_serials_env,
     select_cameras,
 )
-from backend.ni_control import (
-    NIDaqDO,
-    DOLine,
-    list_do_lines,
-    ni_output_enabled,
-    NI_DISABLED_MESSAGE,
-)
-from backend.pulse_manager import PulseManager
 from backend.preview_diagnostics import (
     AsyncDiagnosticsCsvLogger,
     PreviewDiagnosticsAccumulator,
@@ -135,7 +126,6 @@ from gui.calibration_status import CalibrationStatusBar
 from gui.calibration_window import CalibrationWindow
 from gui.camera_preview import CameraPreviewTile, frame_to_qimage
 
-SYNC_WIDTH_RECORD = 0.100  # 100 ms
 
 # The "Compress recordings (MJPEG)" checkbox is pre-selected by
 # backend/compression_policy.py (one camera: MJPEG up to 30 fps; several cameras:
@@ -540,27 +530,6 @@ class MainWindow(QWidget):
         self.compression_hint.setStyleSheet("color: #555; font-size: 11px;")
         setup_inner.addWidget(self.compression_hint)
 
-        # --- Sync / NI-DAQ status ---
-        self.sync_label = QLabel("Sync not available — no DAQ connected")
-        setup_inner.addWidget(self.sync_label)
-
-        daq_row = QHBoxLayout()
-        self.daq_line_combo = QComboBox()
-        self.daq_line_combo.addItem("No lines detected", None)
-        self.daq_line_combo.setMinimumWidth(200)
-        daq_row.addWidget(self.daq_line_combo)
-
-        self.scan_daq_button = QPushButton("Scan")
-        self.scan_daq_button.clicked.connect(self.on_scan_daq_clicked)
-        daq_row.addWidget(self.scan_daq_button)
-
-        self.connect_daq_button = QPushButton("Connect")
-        self.connect_daq_button.setEnabled(False)
-        self.connect_daq_button.clicked.connect(self.on_connect_daq_clicked)
-        daq_row.addWidget(self.connect_daq_button)
-
-        setup_inner.addLayout(daq_row)
-
         # --- Microphone (optional WAV alongside video) ---
         self.audio_label = QLabel("Microphone: scan and choose a device, or leave as no audio.")
         setup_inner.addWidget(self.audio_label)
@@ -631,14 +600,9 @@ class MainWindow(QWidget):
         self.record_button = QPushButton("Start Recording")
         self.record_button.clicked.connect(self.on_record_clicked)
 
-        self.sync_button = QPushButton("Sync Pulse")
-        self.sync_button.setEnabled(False)
-        self.sync_button.clicked.connect(self.on_sync_pulse_clicked)
-
         controls_row = QHBoxLayout()
         controls_row.addWidget(self.preview_button)
         controls_row.addWidget(self.record_button)
-        controls_row.addWidget(self.sync_button)
         session_layout.addLayout(controls_row)
 
         level_row = QHBoxLayout()
@@ -655,15 +619,6 @@ class MainWindow(QWidget):
         level_row.addWidget(self.audio_level_bar, stretch=1)
         session_layout.addLayout(level_row)
 
-        # Disable DAQ controls on non-Windows
-        if not sys.platform.startswith("win"):
-            self.scan_daq_button.setEnabled(False)
-            self.connect_daq_button.setEnabled(False)
-            self.sync_label.setText("Sync not available on this OS")
-
-        # Handle to the DAQ controller (set on connect)
-        self.daq = None
-        self.pulse_manager = None
         self._session_audio: SessionAudioRecorder | None = None
         self._mic_preview: MicLevelPreview | None = None
         self._mic_preview_active = False
@@ -793,9 +748,6 @@ class MainWindow(QWidget):
         self.power_status_timer.start(500)
         self._refresh_power_status()
         self._init_heartbeat()
-
-        # count manual sync pulses during a run
-        self.manual_sync_count = 0
 
     def on_scan_audio_clicked(self):
         """List host audio input devices (external mic, etc.)."""
@@ -2043,98 +1995,6 @@ class MainWindow(QWidget):
         self._apply_state()
         self._refresh_calibration_status()
 
-    def on_scan_daq_clicked(self):
-        """Scan for connected NI-DAQ devices and populate the dropdown."""
-        self.daq_line_combo.clear()
-
-        # NI output is released to the SyncService heartbeat by default. Say so
-        # explicitly rather than letting it look like a hardware fault.
-        if not ni_output_enabled():
-            self.daq_line_combo.addItem("Disabled by configuration", None)
-            self.connect_daq_button.setEnabled(False)
-            self.sync_button.setEnabled(False)
-            self.sync_label.setText(NI_DISABLED_MESSAGE)
-            return
-
-        lines = list_do_lines()
-        if lines:
-            for line in lines:
-                self.daq_line_combo.addItem(line, line)
-            self.connect_daq_button.setEnabled(True)
-            self.sync_label.setText(f"Found {len(lines)} DO line(s) — select one and click Connect")
-        else:
-            self.daq_line_combo.addItem("No lines detected", None)
-            self.connect_daq_button.setEnabled(False)
-            self.sync_label.setText("No NI devices found — check connections and drivers")
-
-    def on_connect_daq_clicked(self):
-        """Connect to the selected NI-DAQ line and update UI."""
-        selected_line = self.daq_line_combo.currentData()
-        if selected_line is None:
-            self.sync_label.setText("No DO line selected")
-            return
-        try:
-            cfg = DOLine(line=selected_line, idle_low=True)
-            self.daq = NIDaqDO(cfg)
-            self.daq.start()
-
-            self.pulse_manager = PulseManager(daq=self.daq, default_width_s=0.010)
-            self.pulse_manager.start()
-
-            self.sync_label.setText(f"Sync available — connected to {selected_line}")
-            self.connect_daq_button.setEnabled(False)
-            self.scan_daq_button.setEnabled(False)
-            self.daq_line_combo.setEnabled(False)
-            self.sync_button.setEnabled(True)
-
-        except Exception as e:
-            self.sync_label.setText(f"Sync not available — {e.__class__.__name__}: {e}")
-            self.daq = None
-            self.pulse_manager = None
-            self.sync_button.setEnabled(False)
-
-    def on_sync_pulse_clicked(self):
-        """Send a sync pulse.
-
-        - If recording: send a sync pulse AND mark its window in the metadata.
-        - If NOT recording: send a simple test pulse only (no logging).
-        """
-        # If NOT recording, just send a test pulse (no logging window)
-        if self.state != AppState.RECORDING:
-            if self.pulse_manager is not None and sys.platform.startswith("win"):
-                try:
-                    # Use a short test pulse
-                    self.pulse_manager.request_pulse(
-                        width_s=SYNC_WIDTH_RECORD,
-                        label="test_pulse",
-                    )
-                    self.sync_label.setText("Test pulse sent (no logging, not recording).")
-                except Exception as e:
-                    self.sync_label.setText(f"Test pulse failed: {e}")
-            else:
-                self.sync_label.setText("DAQ not connected.")
-            return
-
-        # === Recording case: send sync pulse and mark window ===
-        # Increment which manual sync this is
-        self.manual_sync_count += 1
-
-        # Map count -> pulse width
-        width = SYNC_WIDTH_RECORD * (self.manual_sync_count + 1)
-        label = f"manual_sync_{width * 1000:.0f}_ms"
-
-        try:
-            # hardware pulse
-            if self.pulse_manager is not None and sys.platform.startswith("win"):
-                self.pulse_manager.request_pulse(width_s=width, label=label)
-
-            # logging window
-            self.cameras.notify_sync_pulse_window(width_s=width, label=label)
-
-            self.sync_label.setText(f"Sync pulse sent ({label}, {width * 1000:.0f} ms).")
-        except Exception as e:
-            self.sync_label.setText(f"Pulse failed: {e}")
-
     def on_preview_clicked(self):
         if not self.preview_running:
             if self.cameras is None:
@@ -2305,31 +2165,14 @@ class MainWindow(QWidget):
                 print(f"Audio recording failed: {exc}")
                 self.audio_label.setText(f"Microphone: failed ({exc}) — video only")
 
-        # 1) fire a 100 ms hardware pulse
-        if self.pulse_manager is not None and sys.platform.startswith("win"):
-            try:
-                self.pulse_manager.request_pulse(
-                    width_s=SYNC_WIDTH_RECORD,
-                    label="record_start",
-                )
-            except Exception as e:
-                print("Record-start pulse failed:", e)
-
-        # 2) tell the camera to mark frames in this window only
-        # if we actually sent a hardware pulse
-        if self.pulse_manager is not None and sys.platform.startswith("win"):
-            self.cameras.notify_sync_pulse_window(
-                width_s=SYNC_WIDTH_RECORD,
-                label="record_start",
-            )
-
-        self.manual_sync_count = 0  # reset manual counter
+        # No sync pulse is sent from here: only the heartbeat process opens the DAQ.
+        # The sync_label column in the frame metadata stays empty at record start.
         self._reset_label_marker_session()
 
         self.state = AppState.RECORDING
         self._apply_state()
 
-        # Last, so the validated start path (start, diagnostics, mic, sync pulse) runs
+        # Last, so the validated start path (start, diagnostics, mic) runs
         # exactly as before: the status read touches the camera locks and the snapshot fsyncs.
         try:
             self._refresh_calibration_status()
@@ -3064,22 +2907,6 @@ class MainWindow(QWidget):
         except Exception as e:
             print("Error stopping camera on close:", e)
 
-        # Then stop PulseManager (which also stops DAQ)
-        try:
-            if self.pulse_manager is not None:
-                self.pulse_manager.stop()
-                self.pulse_manager = None
-        except Exception as e:
-            print("Error stopping PulseManager on close:", e)
-
-        # If for some reason PulseManager was never started but DAQ was:
-        try:
-            if self.daq is not None:
-                self.daq.stop()
-                self.daq = None
-        except Exception as e:
-            print("Error stopping DAQ on close:", e)
-
         try:
             self.power_status_timer.stop()
             self._stop_mic_preview()
@@ -3092,17 +2919,6 @@ class MainWindow(QWidget):
 def main():
     app = QApplication(sys.argv)
     window = MainWindow()
-
-    # Register cleanup on crash or normal exit
-    def _cleanup_on_exit():
-        try:
-            if getattr(window, "daq", None) is not None:
-                window.daq.stop()
-                print("DAQ disconnected (atexit).")
-        except Exception as e:
-            print("Error during DAQ atexit cleanup:", e)
-
-    atexit.register(_cleanup_on_exit)
 
     window.show()
     sys.exit(app.exec())
