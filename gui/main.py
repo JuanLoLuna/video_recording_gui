@@ -89,6 +89,16 @@ from backend.heartbeat_status import (
 from backend.power_policy import PowerPolicyState, next_power_action
 from backend.recording_warnings import RecordingWarningTracker, format_duration_s
 from backend.recording_paths import SessionPaths, resolve_output_dir
+from backend.gui_settings import (
+    ENV_BY_FIELD,
+    GuiSettings,
+    effective_env,
+    env_overrides,
+    load_gui_settings,
+    save_gui_settings,
+    validate_serials,
+)
+from backend.segment_policy import DEFAULT_SEGMENT_SECONDS, resolve_segment_seconds
 from backend.disk_guard import (
     assess_disk,
     estimate_bytes_per_hour,
@@ -189,12 +199,13 @@ APP_TITLE = "SmartSleeve Recorder"
 RECORD_START_TEXT = "● Start recording"
 RECORD_STOP_TEXT = "■ Stop recording"
 ADJUST_PANEL_WIDTH = 280
-# The status chips, left to right: (key, title). A "disk" chip is planned for a later phase.
+# The status chips, left to right: (key, title).
 CHIP_ORDER = (
     ("cameras", "Cameras"),
     ("microphone", "Microphone"),
     ("heartbeat", "Heartbeat"),
     ("clock", "Clock server"),
+    ("disk", "Disk"),
     ("power", "Power"),
     ("pose", "3D pose"),
 )
@@ -254,8 +265,20 @@ def detect_camera():
 
 
 class MainWindow(QWidget):
-    def __init__(self):
+    # The Disk chip re-reads the free space of the output folder at most this often.
+    DISK_REFRESH_INTERVAL_S = 30.0
+
+    def __init__(self, settings_path=None):
         super().__init__()
+
+        # Settings > Recording values that used to be environment variables only. They are kept in
+        # ~/.sleeve/video_gui_settings.json (settings_path: another file, for tests); an environment
+        # variable set by the operator still wins (backend/gui_settings.py).
+        self._gui_settings_path = settings_path
+        self._gui_settings: GuiSettings = load_gui_settings(settings_path)
+        self._disk_state: tuple[str, str] = ("off", "Disk: checking…")
+        self._disk_detail_text = ""
+        self._disk_checked_at: float | None = None
 
         self.setWindowTitle(APP_TITLE)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -290,7 +313,6 @@ class MainWindow(QWidget):
         self.rec_blink_timer.timeout.connect(self._toggle_rec_blink)
 
         # --- Status chips: one per topic; a click shows that topic's detail widget below ---
-        # (A "Disk" chip comes in a later phase: add it to CHIP_ORDER and chip_row.)
         self.status_chips: dict[str, StatusChip] = {}
         self._chip_selected: str | None = None
         self._chip_auto_shown: set[str] = set()
@@ -330,6 +352,15 @@ class MainWindow(QWidget):
         self.open_power_settings_button.setVisible(sys.platform.startswith("win"))
         power_status_layout.addWidget(self.open_power_settings_button)
         self._power_level = "off"
+        # Detail of the Disk chip: folder, free space, estimated hours left, planned hours.
+        self.disk_detail_label = QLabel("Disk: checking…")
+        self.disk_detail_label.setObjectName("diskDetailLabel")
+        self.disk_detail_label.setWordWrap(True)
+        self.disk_detail_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.disk_detail_label.setStyleSheet(
+            "QLabel#diskDetailLabel { background: #f0f0f0; border: 1px solid #bbb;"
+            " border-radius: 4px; padding: 5px 8px; }"
+        )
         # Heartbeat and clock-server strips (details of the Heartbeat / Clock server chips).
         self._heartbeat_level = "off"
         self._clock_level = "off"
@@ -383,9 +414,8 @@ class MainWindow(QWidget):
         self.recording_warning_frame.setVisible(False)
         layout.addWidget(self.recording_warning_frame)
 
-        # --- Settings > Recording: output folder (persists for this session only; set
-        # SLEEVE_VIDEO_GUI_OUTPUT_DIR to persist across launches -- there is
-        # no QSettings precedent in this repo) ---
+        # --- Settings > Recording: output folder, segment length, planned hours, cameras
+        # (saved in ~/.sleeve/video_gui_settings.json; an environment variable still wins) ---
         output_dir_row = QHBoxLayout()
         output_dir_row.addWidget(QLabel("Output folder"))
         self.output_dir_label = QLabel()
@@ -396,6 +426,11 @@ class MainWindow(QWidget):
         self.choose_output_dir_button.clicked.connect(self.on_choose_output_dir_clicked)
         output_dir_row.addWidget(self.choose_output_dir_button)
         self.settings_dialog.add_layout("recording", output_dir_row)
+        self.output_dir_hint = self._make_settings_hint(
+            "Where recordings are written. Saved; takes effect at the next recording start."
+        )
+        self.settings_dialog.add_row("recording", self.output_dir_hint)
+        self._build_recording_setting_rows()
         # --- Settings > Heartbeat ---
         self.settings_dialog.add_row("heartbeat", self._build_heartbeat_group())
 
@@ -739,6 +774,7 @@ class MainWindow(QWidget):
             "microphone": self.audio_label,
             "heartbeat": self.heartbeat_frame,
             "clock": self.clock_frame,
+            "disk": self.disk_detail_label,
             "power": self.power_status_frame,
             "pose": self.calibration_bar,
         }
@@ -840,10 +876,9 @@ class MainWindow(QWidget):
 
         self._recording_warnings = RecordingWarningTracker()
 
-        # Output folder: None means "let resolve_output_dir() pick" (env
-        # var, then cwd). Set by on_choose_output_dir_clicked; not
-        # persisted across launches -- use SLEEVE_VIDEO_GUI_OUTPUT_DIR for
-        # that.
+        # Output folder: None means "let resolve_output_dir() pick" (the environment variable, else
+        # the saved Settings value, else the working folder). Set by on_choose_output_dir_clicked,
+        # which also saves it (so the saved value is what a later launch picks up).
         self._configured_output_dir: str | None = None
         self._refresh_output_dir_label()
         self.preview_diagnostics_timer = QTimer(self)
@@ -867,6 +902,9 @@ class MainWindow(QWidget):
         self.power_status_timer.timeout.connect(self._refresh_power_status)
         self.power_status_timer.start(500)
         self._refresh_power_status()
+        self.disk_status_timer = QTimer(self)
+        self.disk_status_timer.timeout.connect(self._refresh_disk_status)
+        self.disk_status_timer.start(int(self.DISK_REFRESH_INTERVAL_S * 1000))
         self._init_heartbeat()
 
     def on_scan_audio_clicked(self):
@@ -984,7 +1022,7 @@ class MainWindow(QWidget):
         )
         self.calibration_bar.calibrate_button.setEnabled(can_calibrate)
         self.calibrate_action_button.setEnabled(can_calibrate)  # mirrors the 3D pose bar's button
-        self._update_status_chips()
+        self._refresh_disk_status(force=True)  # also updates the chips
 
     def _open_power_settings(self) -> None:
         """Open Windows Power & battery settings without changing them."""
@@ -1130,19 +1168,231 @@ class MainWindow(QWidget):
         )
         return choice == QMessageBox.StandardButton.Yes
 
+    # ------------------------------------------------------------------
+    # Settings > Recording: values saved in ~/.sleeve/video_gui_settings.json
+    # ------------------------------------------------------------------
+    def _effective_env(self) -> dict:
+        """The mapping handed to every resolver: the real environment plus the saved Settings values
+        (an environment variable set by the operator wins over the saved value)."""
+        return effective_env(self._gui_settings)
+
+    @staticmethod
+    def _make_settings_hint(text: str) -> QLabel:
+        hint = QLabel(text)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #777; font-size: 11px;")
+        return hint
+
+    def _save_gui_settings(self) -> None:
+        try:
+            save_gui_settings(self._gui_settings, self._gui_settings_path)
+        except OSError as exc:
+            self.status_label.setText(f"Could not save the settings: {exc}")
+        self._refresh_disk_status(force=True)  # planned hours / output folder feed the Disk chip
+
+    def _build_recording_setting_rows(self) -> None:
+        saved = self._gui_settings
+        env_set = env_overrides()
+
+        def env_note(field: str) -> str:
+            name = ENV_BY_FIELD[field]
+            return f"set by environment variable {name} (= {os.environ.get(name, '').strip()!r})"
+
+        # Segment length
+        seg_row = QHBoxLayout()
+        seg_row.addWidget(QLabel("Segment length"))
+        self.segment_seconds_spin = QDoubleSpinBox()
+        self.segment_seconds_spin.setDecimals(0)
+        self.segment_seconds_spin.setRange(60, 7200)
+        self.segment_seconds_spin.setSingleStep(60)
+        self.segment_seconds_spin.setSuffix(" s")
+        self.segment_seconds_spin.setValue(saved.segment_seconds or DEFAULT_SEGMENT_SECONDS)
+        seg_row.addWidget(self.segment_seconds_spin)
+        seg_row.addStretch(1)
+        self.settings_dialog.add_layout("recording", seg_row)
+        self.segment_seconds_hint = self._make_settings_hint(
+            "Length of each video file (default 900 s). Takes effect at the next recording start."
+        )
+        self.settings_dialog.add_row("recording", self.segment_seconds_hint)
+        if ENV_BY_FIELD["segment_seconds"] in env_set:
+            self.segment_seconds_spin.setDecimals(3)
+            self.segment_seconds_spin.setRange(0.001, 1_000_000)
+            self.segment_seconds_spin.setValue(resolve_segment_seconds(env=os.environ))
+            self.segment_seconds_spin.setReadOnly(True)
+            self.segment_seconds_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            self.segment_seconds_hint.setText(env_note("segment_seconds"))
+        else:
+            self.segment_seconds_spin.valueChanged.connect(self._on_segment_seconds_changed)
+
+        # Planned hours
+        planned_row = QHBoxLayout()
+        planned_row.addWidget(QLabel("Planned hours"))
+        self.planned_hours_spin = QDoubleSpinBox()
+        self.planned_hours_spin.setDecimals(1)
+        self.planned_hours_spin.setRange(0, 100_000)
+        self.planned_hours_spin.setSingleStep(1)
+        self.planned_hours_spin.setSuffix(" h")
+        self.planned_hours_spin.setSpecialValueText("none")
+        self.planned_hours_spin.setValue(saved.planned_hours or 0)
+        planned_row.addWidget(self.planned_hours_spin)
+        planned_row.addStretch(1)
+        self.settings_dialog.add_layout("recording", planned_row)
+        self.planned_hours_hint = self._make_settings_hint(
+            "How long you plan to record; the disk check warns when free space will not cover it "
+            "('none' = no check). Takes effect at the next recording start and on the Disk chip."
+        )
+        self.settings_dialog.add_row("recording", self.planned_hours_hint)
+        if ENV_BY_FIELD["planned_hours"] in env_set:
+            self.planned_hours_spin.setValue(resolve_planned_hours(env=os.environ) or 0)
+            self.planned_hours_spin.setReadOnly(True)
+            self.planned_hours_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            self.planned_hours_hint.setText(env_note("planned_hours"))
+        else:
+            self.planned_hours_spin.valueChanged.connect(self._on_planned_hours_changed)
+
+        # Cameras (serials, in order)
+        cams_row = QHBoxLayout()
+        cams_row.addWidget(QLabel("Cameras (serials, in order)"))
+        self.camera_serials_edit = QLineEdit(saved.camera_serials)
+        self.camera_serials_edit.setPlaceholderText("all connected, lowest serial first")
+        cams_row.addWidget(self.camera_serials_edit, stretch=1)
+        self.settings_dialog.add_layout("recording", cams_row)
+        self.camera_serials_error = QLabel("")
+        self.camera_serials_error.setWordWrap(True)
+        self.camera_serials_error.setStyleSheet("color: #b71c1c; font-size: 11px; font-weight: 600;")
+        self.camera_serials_error.setVisible(False)
+        self.settings_dialog.add_row("recording", self.camera_serials_error)
+        self.camera_serials_hint = self._make_settings_hint(
+            "Serial numbers of the cameras to record, in this order (e.g. 26134271, 23227865); "
+            "empty = all connected cameras. Takes effect at the next Detect."
+        )
+        self.settings_dialog.add_row("recording", self.camera_serials_hint)
+        if ENV_BY_FIELD["camera_serials"] in env_set:
+            self.camera_serials_edit.setText(os.environ.get(ENV_BY_FIELD["camera_serials"], "").strip())
+            self.camera_serials_edit.setReadOnly(True)
+            self.camera_serials_hint.setText(env_note("camera_serials"))
+        else:
+            self.camera_serials_edit.textChanged.connect(self._validate_camera_serials_text)
+            self.camera_serials_edit.editingFinished.connect(self._on_camera_serials_edited)
+
+        if ENV_BY_FIELD["output_dir"] in env_set:
+            # Browse… stays usable, as before this Settings window: the environment variable
+            # gives the folder at launch, a Browse… choice overrides it until the app closes.
+            self.output_dir_hint.setText(
+                env_note("output_dir") + " at launch; Browse… overrides it until the app closes."
+            )
+
+    def _on_segment_seconds_changed(self, value: float) -> None:
+        self._gui_settings.segment_seconds = float(value)
+        self._save_gui_settings()
+
+    def _on_planned_hours_changed(self, value: float) -> None:
+        self._gui_settings.planned_hours = float(value) if value > 0 else None
+        self._save_gui_settings()
+
+    def _validate_camera_serials_text(self, text: str) -> bool:
+        ok = validate_serials(text)
+        self.camera_serials_error.setText(
+            "" if ok else "Serial numbers: digits only, separated by commas or spaces. Not saved."
+        )
+        self.camera_serials_error.setVisible(not ok)
+        return ok
+
+    def _on_camera_serials_edited(self) -> None:
+        text = self.camera_serials_edit.text()
+        if not self._validate_camera_serials_text(text):
+            return  # shown in red, nothing saved
+        self._gui_settings.camera_serials = text.strip()
+        self._save_gui_settings()
+
     def on_choose_output_dir_clicked(self) -> None:
-        current = self._configured_output_dir or str(resolve_output_dir(create=False))
+        current = self._configured_output_dir or str(
+            resolve_output_dir(env=self._effective_env(), create=False)
+        )
         chosen = QFileDialog.getExistingDirectory(self, "Choose output folder", current)
         if chosen:
             self._configured_output_dir = chosen
+            self._gui_settings.output_dir = chosen
             self._refresh_output_dir_label()
+            self._save_gui_settings()
+
+    def _current_output_dir(self) -> Path:
+        """Where a recording would land (nothing is created)."""
+        return resolve_output_dir(
+            explicit=self._configured_output_dir, env=self._effective_env(), create=False
+        )
 
     def _refresh_output_dir_label(self) -> None:
         # create=False: just show where a recording would land, without
         # side-effecting the filesystem merely by displaying it.
-        shown = self._configured_output_dir or str(resolve_output_dir(create=False))
+        shown = str(self._current_output_dir())
         self.output_dir_label.setText(shown)
         self.output_dir_label.setToolTip(shown)
+        self._refresh_disk_status(force=True)
+
+    # ------------------------------------------------------------------
+    # Disk chip: free space of the output folder's drive (shutil.disk_usage only, no folder scan)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _gb_text(n_bytes: float) -> str:
+        gb = n_bytes / 1e9
+        return f"{gb / 1000:.1f} TB" if gb >= 1000 else f"{gb:.0f} GB"
+
+    def _refresh_disk_status(self, force: bool = False) -> None:
+        """Re-read the free space (at most every DISK_REFRESH_INTERVAL_S unless forced) and update the chip."""
+        if not hasattr(self, "disk_detail_label") or not hasattr(self, "cameras"):
+            return
+        now = time.monotonic()
+        last = self._disk_checked_at
+        if not force and last is not None and now - last < self.DISK_REFRESH_INTERVAL_S:
+            return
+        self._disk_checked_at = now
+        recording = getattr(self, "state", None) == AppState.RECORDING
+        out_dir = self._current_output_dir()
+        planned = resolve_planned_hours(env=self._effective_env())
+        planned_text = (
+            f"{planned:g} h" if planned is not None else "not set (no planned-hours check)"
+        )
+        lines = [f"Output folder: {out_dir}"]
+        probe = out_dir
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            if not probe.exists():
+                raise FileNotFoundError(f"{out_dir} (and its drive) cannot be reached")
+            sample = sample_disk_usage(probe, at_s=now)
+        except OSError as exc:
+            self._disk_state = ("off", "Disk: unavailable")
+            lines += [f"Free space: cannot be read ({exc})", f"Planned hours: {planned_text}"]
+        else:
+            if probe != out_dir:
+                lines.append(f"(the folder does not exist yet; the space of {probe} is shown)")
+            # Until a camera's frame size is readable (it is, once the preview runs) there is no write
+            # rate to project: only the hard floor counts, and no hours are shown.
+            rates = [r for r in (s.controller.get_stream_rate() for s in self._slots()) if r is not None]
+            rate = estimate_bytes_per_hour(rates) if rates else 0
+            verdict = assess_disk(sample, bytes_per_hour=rate, planned_hours=planned)
+            level = {"safe": "ok", "warning": "warn", "danger": "bad"}[verdict.level]
+            text = f"Disk: {self._gb_text(sample.free_bytes)} free"
+            if recording and rate > 0:
+                text += f" · ~{verdict.hours_remaining:.1f} h left"
+            self._disk_state = (level, text)
+            lines.append(
+                f"Free space: {self._gb_text(sample.free_bytes)} of {self._gb_text(sample.total_bytes)}"
+            )
+            if rate > 0:
+                lines.append(
+                    f"Estimated time left: ~{verdict.hours_remaining:.1f} h "
+                    f"(at the estimated write rate of {self._gb_text(rate)}/h)"
+                )
+            else:
+                lines.append("Estimated time left: unknown until a camera is detected")
+            lines.append(f"Planned hours: {planned_text} (Settings > Recording)")
+            if verdict.level != "safe":
+                lines.append(verdict.reason)
+        self._disk_detail_text = "\n".join(lines)
+        self.disk_detail_label.setText(self._disk_detail_text)
+        self._update_status_chips()
 
     def _estimated_bytes_per_hour(self) -> int:
         """Sum of every camera's real frame size x fps (default rate if none is readable)."""
@@ -1173,7 +1423,7 @@ class MainWindow(QWidget):
         verdict = assess_disk(
             sample,
             bytes_per_hour=self._estimated_bytes_per_hour(),
-            planned_hours=resolve_planned_hours(),
+            planned_hours=resolve_planned_hours(env=self._effective_env()),
         )
         if verdict.recording_blocked:
             if not bypass_confirmation:
@@ -1344,6 +1594,8 @@ class MainWindow(QWidget):
         states["clock"] = (level, "Clock server: " + {
             "ok": "ok", "warn": "check", "bad": "not running", "off": "unknown"}[level])
 
+        states["disk"] = self._disk_state
+
         level = self._power_level
         states["power"] = (level, "Power: " + {
             "ok": "ok", "warn": "warning", "bad": "problem", "off": "n/a"}[level])
@@ -1359,7 +1611,7 @@ class MainWindow(QWidget):
 
     def _update_status_chips(self) -> None:
         """Refresh every chip; show the detail of a chip that just turned red when none is open."""
-        if not hasattr(self, "_chip_detail_widgets") or not hasattr(self, "cameras"):
+        if not hasattr(self, "_chip_detail_widgets") or not hasattr(self, "cameras") or not hasattr(self, "state"):
             return
         for key, (level, text) in self._chip_states().items():
             chip = self.status_chips[key]
@@ -2222,7 +2474,7 @@ class MainWindow(QWidget):
             self._clear_camera_group()
             return False, (
                 format_camera_summary(selection)
-                + " Check the connection or SLEEVE_VIDEO_GUI_CAMERA_SERIALS."
+                + " Check the connection or Settings > Recording > Cameras."
             )
         self._install_camera_group(selection)
         if len(selection.bound) == 1:
@@ -2245,7 +2497,7 @@ class MainWindow(QWidget):
         self.status_label.setText("Detecting camera...")
         try:
             discovered = enumerate_cameras()
-            selection = select_cameras(discovered, parse_serials_env())
+            selection = select_cameras(discovered, parse_serials_env(self._effective_env()))
         except Exception as exc:
             self._clear_camera_group()
             found, message = False, f"Error: could not list cameras ({exc})"
@@ -2364,7 +2616,9 @@ class MainWindow(QWidget):
         # segments manifest, events) from one stem, so they can't
         # drift out of sync with each other. Every camera shares the
         # session's timestamp; each camera's files carry its own tag.
-        output_dir = resolve_output_dir(explicit=self._configured_output_dir)
+        output_dir = resolve_output_dir(
+            explicit=self._configured_output_dir, env=self._effective_env()
+        )
         if not self._confirm_disk_safe_to_record(
             output_dir, bypass_confirmation=bypass_confirmation
         ):
@@ -2391,6 +2645,7 @@ class MainWindow(QWidget):
             lambda slot: paths_by_serial[slot.serial],
             lambda slot: slot.controller.get_acquisition_frame_rate() or 30.0,
             best_effort=bypass_confirmation,
+            segment_seconds=resolve_segment_seconds(env=self._effective_env()),
         )
         self.status_label.setText(result.message)
         QApplication.processEvents()

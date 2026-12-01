@@ -20,6 +20,10 @@ except ImportError:  # pragma: no cover
 if HAVE_QT:
     import backend.spinnaker_system as spinnaker_system
     from backend.camera_registry import CAMERA_SERIALS_ENV
+    from backend.disk_guard import PLANNED_HOURS_ENV
+    from backend.gui_settings import GuiSettings, load_gui_settings, save_gui_settings
+    from backend.recording_paths import OUTPUT_DIR_ENV
+    from backend.segment_policy import SEGMENT_SECONDS_ENV, segment_frames_for
     from backend.spinnaker_system import SharedSystemHolder
     from gui.main import APP_TITLE, AppState, MainWindow
     from gui.status_chips import LEVELS, StatusChip
@@ -61,7 +65,8 @@ class MainWindowLayoutTests(unittest.TestCase):
         app()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        saved = {k: os.environ.get(k) for k in ("SLEEVE_VIDEO_GUI_SEGMENT_SECONDS", CAMERA_SERIALS_ENV)}
+        saved = {k: os.environ.get(k) for k in ("SLEEVE_VIDEO_GUI_SEGMENT_SECONDS", CAMERA_SERIALS_ENV,
+                                                PLANNED_HOURS_ENV, OUTPUT_DIR_ENV)}
 
         def restore_environ():
             for key, value in saved.items():
@@ -72,15 +77,20 @@ class MainWindowLayoutTests(unittest.TestCase):
 
         self.addCleanup(restore_environ)
         os.environ["SLEEVE_VIDEO_GUI_SEGMENT_SECONDS"] = "1"
-        os.environ.pop(CAMERA_SERIALS_ENV, None)
+        for name in (CAMERA_SERIALS_ENV, PLANNED_HOURS_ENV, OUTPUT_DIR_ENV):
+            os.environ.pop(name, None)
+        self.settings_path = os.path.join(self.tmp.name, "gui_settings.json")  # never the real ~/.sleeve
         previous = spinnaker_system._default_holder
         self.addCleanup(lambda: setattr(spinnaker_system, "_default_holder", previous))
 
-    def window(self, *specs):
+    def window(self, *specs, saved=None, configure_output=True):
         cameras = [FakeCamera(*spec) for spec in specs]
         spinnaker_system._default_holder = SharedSystemHolder(lambda: FakeSystem(cameras))
-        window = MainWindow()
-        window._configured_output_dir = self.tmp.name
+        if saved is not None:
+            save_gui_settings(saved, self.settings_path)
+        window = MainWindow(settings_path=self.settings_path)
+        if configure_output:
+            window._configured_output_dir = self.tmp.name
         window._confirm_power_safe_to_record = lambda: True
         window._confirm_disk_safe_to_record = lambda *a, **k: True
         self.addCleanup(window.close)
@@ -94,7 +104,7 @@ class MainWindowLayoutTests(unittest.TestCase):
     def test_chips_follow_the_state_the_detail_widgets_show(self):
         w = self.window(("23227865", "Firefly", 32, 24))
         chips = w.status_chips
-        self.assertEqual(list(chips), ["cameras", "microphone", "heartbeat", "clock", "power", "pose"])
+        self.assertEqual(list(chips), ["cameras", "microphone", "heartbeat", "clock", "disk", "power", "pose"])
         self.assertEqual((chips["cameras"].level, chips["cameras"].chip_text), ("off", "Cameras: not detected"))
         self.assertEqual(chips["microphone"].level, "off")
         self.assertEqual(chips["pose"].level, "off")
@@ -129,7 +139,7 @@ class MainWindowLayoutTests(unittest.TestCase):
         w = self.window(("23227865", "Firefly", 32, 24))
         details = {
             "cameras": w.preview_health_label, "microphone": w.audio_label,
-            "heartbeat": w.heartbeat_frame, "clock": w.clock_frame,
+            "heartbeat": w.heartbeat_frame, "clock": w.clock_frame, "disk": w.disk_detail_label,
             "power": w.power_status_frame, "pose": w.calibration_bar,
         }
         self.assertEqual(w._chip_detail_widgets, details)
@@ -200,6 +210,7 @@ class MainWindowLayoutTests(unittest.TestCase):
         self.assertFalse(d.isModal())
         placement = {
             "recording": (w.output_dir_label, w.choose_output_dir_button, w.frame_rate_spin,
+                          w.segment_seconds_spin, w.planned_hours_spin, w.camera_serials_edit,
                           w.compression_checkbox, w.frame_rate_hint, w.compression_hint),
             "audio": (w.audio_input_combo, w.scan_audio_button, w.audio_monitor_checkbox,
                       w.mic_preview_button, w.audio_output_combo, w.scan_output_button),
@@ -293,6 +304,216 @@ class MainWindowLayoutTests(unittest.TestCase):
         self.assertEqual(w.windowTitle(), "SmartSleeve Recorder — Paused for power safety")
         w._power_paused = False
         w.on_preview_clicked()
+
+    # ------------------------------------------------- saved Recording settings (Task A)
+    def test_saved_values_load_into_the_rows_and_reach_the_resolvers(self):
+        os.environ.pop(SEGMENT_SECONDS_ENV)
+        saved = GuiSettings(output_dir=self.tmp.name, segment_seconds=120.0, planned_hours=6.0,
+                            camera_serials="26134271, 23227865")
+        w = self.window(("23227865", "Firefly", 32, 24), ("26134271", "Blackfly S", 64, 48),
+                        saved=saved, configure_output=False)
+        self.assertEqual(w.segment_seconds_spin.value(), 120.0)
+        self.assertEqual(w.planned_hours_spin.value(), 6.0)
+        self.assertEqual(w.camera_serials_edit.text(), "26134271, 23227865")
+        self.assertEqual(w.output_dir_label.text(), self.tmp.name)  # saved folder used at startup
+        self.assertFalse(w.segment_seconds_spin.isReadOnly())
+        # Detect uses the saved camera order
+        w.on_detect_clicked()
+        self.assertEqual([s.serial for s in w._slots()], ["26134271", "23227865"])
+        w.on_preview_clicked()
+        # segment length is read at recording start
+        self.assertTrue(w._begin_recording_session(bypass_confirmation=True), w.status_label.text())
+        for slot in w._slots():
+            fps = slot.controller.recording_fps
+            self.assertEqual(slot.controller._max_frames_per_segment, segment_frames_for(fps, 120.0))
+        self.assertEqual(str(w._rec_session_paths.output_dir), self.tmp.name)
+        w._stop_recording_session("Recording stopped.")
+        w.on_preview_clicked()
+
+    def test_changing_a_row_saves_and_the_next_use_sees_it(self):
+        os.environ.pop(SEGMENT_SECONDS_ENV)
+        w = self.window(("23227865", "Firefly", 32, 24), ("26134271", "Blackfly S", 64, 48))
+        self.assertEqual(load_gui_settings(self.settings_path), GuiSettings())  # nothing saved by merely opening
+        w.segment_seconds_spin.setValue(300)
+        w.planned_hours_spin.setValue(12)
+        w.camera_serials_edit.setText("26134271")
+        w.camera_serials_edit.editingFinished.emit()
+        self.assertEqual(load_gui_settings(self.settings_path),
+                         GuiSettings(segment_seconds=300.0, planned_hours=12.0, camera_serials="26134271"))
+        w.planned_hours_spin.setValue(0)  # "none"
+        self.assertEqual(w.planned_hours_spin.specialValueText(), "none")
+        self.assertIsNone(load_gui_settings(self.settings_path).planned_hours)
+        w.on_detect_clicked()
+        self.assertEqual([s.serial for s in w._slots()], ["26134271"])
+        w.on_preview_clicked()
+        self.assertTrue(w._begin_recording_session(bypass_confirmation=True), w.status_label.text())
+        ctrl = w._slots()[0].controller
+        self.assertEqual(ctrl._max_frames_per_segment, segment_frames_for(ctrl.recording_fps, 300.0))
+        w._stop_recording_session("Recording stopped.")
+        w.on_preview_clicked()
+
+    def test_browse_saves_the_output_folder_and_a_new_window_uses_it(self):
+        w = self.window(("23227865", "Firefly", 32, 24), configure_output=False)
+        chosen = os.path.join(self.tmp.name, "picked")
+        os.makedirs(chosen)
+        with mock.patch("gui.main.QFileDialog.getExistingDirectory", return_value=chosen):
+            w.choose_output_dir_button.click()
+        self.assertEqual(load_gui_settings(self.settings_path).output_dir, chosen)
+        self.assertEqual(w.output_dir_label.text(), chosen)
+        w2 = self.window(("23227865", "Firefly", 32, 24), configure_output=False)
+        self.assertEqual(w2.output_dir_label.text(), chosen)
+
+    def test_environment_variable_wins_and_makes_the_field_read_only(self):
+        os.environ[SEGMENT_SECONDS_ENV] = "20"
+        os.environ[PLANNED_HOURS_ENV] = "240"
+        os.environ[CAMERA_SERIALS_ENV] = "26134271"
+        os.environ[OUTPUT_DIR_ENV] = os.path.join(self.tmp.name, "envout")
+        saved = GuiSettings(output_dir="/saved/out", segment_seconds=300.0, planned_hours=6.0,
+                            camera_serials="23227865")
+        w = self.window(("23227865", "Firefly", 32, 24), ("26134271", "Blackfly S", 64, 48),
+                        saved=saved, configure_output=False)
+        self.assertTrue(w.segment_seconds_spin.isReadOnly())
+        self.assertEqual(w.segment_seconds_spin.value(), 20.0)
+        self.assertIn("set by environment variable SLEEVE_VIDEO_GUI_SEGMENT_SECONDS", w.segment_seconds_hint.text())
+        self.assertTrue(w.planned_hours_spin.isReadOnly())
+        self.assertEqual(w.planned_hours_spin.value(), 240.0)
+        self.assertIn("set by environment variable SLEEVE_VIDEO_GUI_PLANNED_HOURS", w.planned_hours_hint.text())
+        self.assertTrue(w.camera_serials_edit.isReadOnly())
+        self.assertEqual(w.camera_serials_edit.text(), "26134271")
+        self.assertIn("set by environment variable SLEEVE_VIDEO_GUI_CAMERA_SERIALS", w.camera_serials_hint.text())
+        # The output folder env var only sets the folder at launch; Browse… still overrides it (as before).
+        self.assertTrue(w.choose_output_dir_button.isEnabled())
+        self.assertIn("set by environment variable SLEEVE_VIDEO_GUI_OUTPUT_DIR", w.output_dir_hint.text())
+        self.assertEqual(w.output_dir_label.text(), os.environ[OUTPUT_DIR_ENV])
+        browsed = os.path.join(self.tmp.name, "browsed")
+        os.makedirs(browsed)
+        with mock.patch("gui.main.QFileDialog.getExistingDirectory", return_value=browsed):
+            w.choose_output_dir_button.click()
+        self.assertEqual(w.output_dir_label.text(), browsed)
+        self.assertEqual(str(w._current_output_dir()), browsed)
+        w.on_detect_clicked()
+        self.assertEqual([s.serial for s in w._slots()], ["26134271"])
+        # env-set fields are not written to the file; the Browse… choice is (the env var wins again at launch)
+        expected = GuiSettings(output_dir=browsed, segment_seconds=300.0, planned_hours=6.0,
+                               camera_serials="23227865")
+        self.assertEqual(load_gui_settings(self.settings_path), expected)
+
+    def test_serial_validation_shows_an_error_and_saves_nothing(self):
+        w = self.window(("23227865", "Firefly", 32, 24))
+        w.settings_dialog.show()
+        self.addCleanup(w.settings_dialog.hide)
+        w.camera_serials_edit.setText("26134271, abc")
+        w.camera_serials_edit.editingFinished.emit()
+        self.assertTrue(w.camera_serials_error.isVisibleTo(w.settings_dialog))
+        self.assertIn("digits", w.camera_serials_error.text())
+        self.assertEqual(load_gui_settings(self.settings_path).camera_serials, "")
+        w.camera_serials_edit.setText("26134271 23227865")
+        w.camera_serials_edit.editingFinished.emit()
+        self.assertFalse(w.camera_serials_error.isVisibleTo(w.settings_dialog))
+        self.assertEqual(load_gui_settings(self.settings_path).camera_serials, "26134271 23227865")
+
+    # ------------------------------------------------------------------ Disk chip (Task B)
+    GB = 10**9
+
+    def _usage(self, free_gb, total_gb=4000):
+        """A stand-in for gui.main.sample_disk_usage reporting `free_gb` free."""
+        from backend.disk_guard import DiskSample
+        return mock.Mock(side_effect=lambda path, at_s: DiskSample(
+            int(total_gb * self.GB), int((total_gb - free_gb) * self.GB), int(free_gb * self.GB), at_s))
+
+    def _big_rate(self, w):
+        """Make every camera report 1280x1024 mono at 100 fps (the fake cameras are tiny); return bytes/hour."""
+        from backend.disk_guard import StreamRate
+        for slot in w._slots():
+            patcher = mock.patch.object(slot.controller, "get_stream_rate",
+                                        return_value=StreamRate(1280, 1024, 1, 100.0))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return w._estimated_bytes_per_hour()
+
+    def _disk(self, w, free_gb, **kw):
+        with mock.patch("gui.main.sample_disk_usage", self._usage(free_gb, **kw)):
+            w._refresh_disk_status(force=True)
+        return w.status_chips["disk"]
+
+    def test_disk_chip_sits_before_power_and_shows_free_space(self):
+        w = self.window(("23227865", "Firefly", 32, 24))
+        keys = list(w.status_chips)
+        self.assertEqual(keys.index("disk") + 1, keys.index("power"))
+        chip = self._disk(w, 412)
+        self.assertEqual((chip.level, chip.chip_text), ("ok", "Disk: 412 GB free"))
+        # no camera detected: no write rate to project, only the hard floor (20 GiB) counts
+        self.assertEqual(self._disk(w, 15).level, "bad")
+        self.assertEqual(self._disk(w, 25).level, "ok")
+
+    def test_disk_chip_levels_follow_assess_disk_with_the_detected_cameras(self):
+        w = self.window(("23227865", "Firefly", 32, 24))
+        w.on_detect_clicked()
+        self.assertEqual(self._disk(w, 25).level, "ok")  # frame size not readable yet: only the floor counts
+        w.on_preview_clicked()
+        rate = self._big_rate(w)
+        hours = lambda h: h * rate / self.GB  # free GB for h hours
+        self.assertEqual(self._disk(w, hours(500)).level, "ok")
+        self.assertEqual(self._disk(w, hours(5)).level, "warn")   # under the 8 h warning line
+        self.assertEqual(self._disk(w, hours(1)).level, "bad")    # under the 2 h critical line
+        self.assertEqual(self._disk(w, 15).level, "bad")          # under the hard floor: recording blocked
+        # planned hours above what fits: orange even when well above the 8 h line
+        w.planned_hours_spin.setValue(1000)
+        with mock.patch("gui.main.sample_disk_usage", self._usage(hours(500))):
+            w._refresh_disk_status(force=True)
+        self.assertEqual(w.status_chips["disk"].level, "warn")
+        self.assertIn("1000 h", w.disk_detail_label.text())
+        w.on_preview_clicked()
+
+    def test_disk_chip_text_and_detail_while_recording(self):
+        w = self.window(("23227865", "Firefly", 32, 24))
+        w.on_detect_clicked()
+        w.on_preview_clicked()
+        w.planned_hours_spin.setValue(3)
+        self.assertTrue(w._begin_recording_session(bypass_confirmation=True), w.status_label.text())
+        rate = self._big_rate(w)
+        free_gb = 20 * rate / self.GB  # 20 hours
+        chip = self._disk(w, free_gb, total_gb=20000)
+        self.assertRegex(chip.chip_text, r"^Disk: \d+\.\d TB free · ~20\.0 h left$")
+        self.assertEqual(chip.level, "ok")
+        detail = w.disk_detail_label.text()
+        self.assertIn("Output folder: " + self.tmp.name, detail)
+        self.assertIn("Free space: %.1f TB of 20.0 TB" % (free_gb / 1000), detail)
+        self.assertIn("Estimated time left: ~20.0 h", detail)
+        self.assertIn("Planned hours: 3 h", detail)
+        w.status_chips["disk"].click()
+        self.assertTrue(w.disk_detail_label.isVisibleTo(w))
+        w._stop_recording_session("Recording stopped.")
+        self.assertNotIn("left", w.status_chips["disk"].chip_text)  # hours only while recording
+        w.on_preview_clicked()
+
+    def test_disk_chip_is_grey_with_the_reason_when_the_folder_is_unreachable(self):
+        w = self.window(("23227865", "Firefly", 32, 24))
+        with mock.patch("gui.main.sample_disk_usage", side_effect=PermissionError("denied")):
+            w._refresh_disk_status(force=True)
+        chip = w.status_chips["disk"]
+        self.assertEqual((chip.level, chip.chip_text), ("off", "Disk: unavailable"))
+        self.assertIn("cannot be read (denied)", w.disk_detail_label.text())
+        # a folder that does not exist yet shows the space of its nearest existing parent
+        w._configured_output_dir = os.path.join(self.tmp.name, "not", "yet")
+        chip = self._disk(w, 300)
+        self.assertEqual(chip.level, "ok")
+        self.assertIn("does not exist yet", w.disk_detail_label.text())
+
+    def test_disk_refresh_is_throttled_to_30_seconds_unless_forced(self):
+        w = self.window(("23227865", "Firefly", 32, 24))
+        with mock.patch("gui.main.sample_disk_usage", self._usage(300)) as du:
+            w._refresh_disk_status(force=True)
+            w._refresh_disk_status()
+            w._refresh_disk_status()
+            self.assertEqual(du.call_count, 1)
+            w._disk_checked_at -= 31
+            w._refresh_disk_status()
+            self.assertEqual(du.call_count, 2)
+            w._configured_output_dir = self.tmp.name
+            w._refresh_output_dir_label()  # output folder changed: immediate
+            self.assertEqual(du.call_count, 3)
+        self.assertEqual(w.disk_status_timer.interval(), 30000)
 
 
 if __name__ == "__main__":

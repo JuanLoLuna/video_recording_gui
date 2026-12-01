@@ -1464,7 +1464,9 @@ class CameraController:
     # Recording control (GUI thread): only set flags
     # ------------------------------------------------------------------
 
-    def start_recording(self, session_paths: SessionPaths, fps: float = 30.0):
+    def start_recording(
+        self, session_paths: SessionPaths, fps: float = 30.0, segment_seconds: float | None = None
+    ):
         """
         Request recording to start. The acquisition thread will
         actually open the video writer and begin appending frames.
@@ -1476,18 +1478,25 @@ class CameraController:
         Returns:
             (ok: bool, message: str)
         """
-        ok, message = self.prepare_recording(session_paths, fps=fps)
+        ok, message = self.prepare_recording(
+            session_paths, fps=fps, segment_seconds=segment_seconds
+        )
         if not ok or self._prepared is None:
             return ok, message  # a refusal, or "already in progress"
         return self.begin_recording()
 
-    def prepare_recording(self, session_paths: SessionPaths, fps: float = 30.0):
+    def prepare_recording(
+        self, session_paths: SessionPaths, fps: float = 30.0, segment_seconds: float | None = None
+    ):
         """Phase 1 of a start: open the sidecars and reset per-session state.
 
         Nothing is recorded yet -- the acquisition thread only starts writing
         video after begin_recording() raises the start flag. A failure here
         leaves the controller exactly as it was, so a refusal costs nothing.
         Pair with begin_recording() (go) or abort_prepared() (cancel).
+
+        segment_seconds (optional) is the segment length for this session; None
+        reads the environment variable (resolve_segment_seconds).
         """
         if not self.acquiring or self.cam is None:
             return False, "Cannot record: camera is not acquiring."
@@ -1600,7 +1609,9 @@ class CameraController:
         self._pending_fault_roll_gap_s = None
         self._mark_next_frame_segment_resume = False
         self._metadata_segment = 0
-        self._max_frames_per_segment = segment_frames_for(fps, resolve_segment_seconds())
+        self._max_frames_per_segment = segment_frames_for(
+            fps, segment_seconds if segment_seconds else resolve_segment_seconds()
+        )
         self._timeline_baseline = TimelineBaseline(
             session_start_wall_s=time.time(),
             session_start_mono_s=time.perf_counter(),
