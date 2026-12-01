@@ -53,9 +53,54 @@ def running_text(state, header: Optional[dict], log_path=None, found_earlier: bo
     return text
 
 
+def _ago(s: float) -> str:
+    s = max(0.0, float(s))
+    if s < 90:
+        return "%d s" % round(s)
+    if s < 5400:
+        return "%d min" % round(s / 60)
+    return "%.1f h" % (s / 3600)
+
+
+def max_interval_s(state, header: Optional[dict]) -> Optional[float]:
+    """The maximum pulse interval: from the log header, else from the settings in the state file."""
+    for v in (((header or {}).get("config") or {}).get("max_interval_s"),
+              (getattr(state, "settings", None) or {}).get("max_interval_s")):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def pulse_text(summary, max_interval: Optional[float]) -> tuple[str, bool]:
+    """(' · N pulses · last 3 s ago[ · K errors (last: ...)]', needs_attention) for a running heartbeat.
+    Attention (orange): errors > 0, or no pulse for more than 2 x max interval + 5 s."""
+    if summary is None:
+        return "", False
+    attention = False
+    text = " · %d pulse%s" % (summary.pulses, "" if summary.pulses == 1 else "s")
+    ago = summary.seconds_since_last_pulse
+    if ago is None:
+        text += " · no pulse yet"
+    else:
+        text += " · last %s ago" % _ago(ago)
+        if max_interval is not None and ago > 2 * max_interval + 5:
+            text += " · no pulse for %s" % _ago(ago)
+            attention = True
+    if summary.errors > 0:
+        text += " · %d error%s (last: %s)" % (summary.errors, "" if summary.errors == 1 else "s",
+                                              summary.last_error or "?")
+        attention = True
+    if summary.line3_state == "down":
+        text += " · line 3 down"
+        attention = True
+    return text, attention
+
+
 def status_for(busy: Optional[str], state, header: Optional[dict] = None, log_path=None,
-               error: str = "", found_earlier: bool = False) -> tuple[str, str]:
-    """(colour, text).  busy is None, 'starting' or 'stopping'."""
+               error: str = "", found_earlier: bool = False, summary=None) -> tuple[str, str]:
+    """(colour, text).  busy is None, 'starting' or 'stopping'.  summary: HeartbeatLogSummary or None."""
     if busy == "starting":
         return ORANGE, "Heartbeat: starting…"
     if busy == "stopping":
@@ -64,7 +109,13 @@ def status_for(busy: Optional[str], state, header: Optional[dict] = None, log_pa
         first = error.strip().splitlines()[0] if error.strip() else error
         return RED, "Heartbeat error: %s" % first
     if state is not None:
-        return GREEN, running_text(state, header, log_path, found_earlier)
+        text = running_text(state, header, log_path, found_earlier)
+        extra, attention = pulse_text(summary, max_interval_s(state, header))
+        if extra:
+            # keep the "(found running ...)" note last
+            note = " (found running, started by an earlier GUI session)"
+            text = (text[:-len(note)] + extra + note) if text.endswith(note) else text + extra
+        return (ORANGE if attention else GREEN), text
     return GREY, "Heartbeat: stopped"
 
 
@@ -98,9 +149,39 @@ def load_settings(path=None) -> HeartbeatSettings:
         return HeartbeatSettings()
 
 
-def save_settings(s: HeartbeatSettings, path=None) -> None:
+CLOCK_KEY = "clock_script_path"     # GUI-only field in the same file (heartbeat.py does not use it)
+
+
+def load_clock_script_path(path=None) -> str:
+    try:
+        d = json.loads(Path(path or DEFAULT_SETTINGS_PATH).read_text(encoding="utf-8"))
+        v = d.get(CLOCK_KEY) if isinstance(d, dict) else ""
+        return v if isinstance(v, str) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def save_settings(s: HeartbeatSettings, path=None, clock_script_path: Optional[str] = None) -> None:
+    """clock_script_path None keeps the value already in the file."""
     p = Path(path or DEFAULT_SETTINGS_PATH)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(s.to_dict(), indent=2) + "\n", encoding="utf-8")
+    d = s.to_dict()
+    d[CLOCK_KEY] = load_clock_script_path(p) if clock_script_path is None else clock_script_path
+    tmp.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def save_clock_script_path(value: str, path=None) -> None:
+    """Change only the clock script field of the settings file (other fields kept as they are)."""
+    p = Path(path or DEFAULT_SETTINGS_PATH)
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    d[CLOCK_KEY] = value
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, p)

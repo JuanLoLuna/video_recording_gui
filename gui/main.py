@@ -78,7 +78,15 @@ from backend.heartbeat_process import (
     read_header as read_heartbeat_header,
     validate as validate_heartbeat_settings,
 )
+from backend.clock_server_status import (
+    ClockServerStatus,
+    default_script_path as default_clock_script_path,
+    run_status as run_clock_server_status,
+)
+from backend.heartbeat_log import HeartbeatLogReader
 from backend.heartbeat_status import (
+    load_clock_script_path,
+    save_clock_script_path,
     load_settings as load_heartbeat_settings,
     save_settings as save_heartbeat_settings,
     settings_from_fields as heartbeat_settings_from_fields,
@@ -2648,6 +2656,8 @@ class MainWindow(QWidget):
         self._heartbeat_error = ""
         self._heartbeat_found_earlier = False
         self._heartbeat_header_cache: dict = {}          # log path -> header dict
+        self._heartbeat_log_reader = HeartbeatLogReader()   # incremental tail of the jsonl (cheap)
+        self._heartbeat_log_pid = None                      # reader is reset when the heartbeat run changes
         self.heartbeat_frame = QFrame()
         self.heartbeat_frame.setObjectName("heartbeatFrame")
         row = QHBoxLayout(self.heartbeat_frame)
@@ -2659,6 +2669,24 @@ class MainWindow(QWidget):
         self.heartbeat_button.clicked.connect(self._on_heartbeat_button_clicked)
         row.addWidget(self.heartbeat_button)
         layout.addWidget(self.heartbeat_frame)
+        self._build_clock_strip(layout)
+
+    def _build_clock_strip(self, layout) -> None:
+        """Second strip: the clock server (server.exe), polled every 30 s by sleeve-clock.ps1 off the GUI thread."""
+        self._clock_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clock-status")
+        self._clock_job: Future | None = None
+        self.clock_frame = QFrame()
+        self.clock_frame.setObjectName("clockFrame")
+        row = QHBoxLayout(self.clock_frame)
+        row.setContentsMargins(8, 5, 8, 5)
+        self.clock_label = QLabel("Clock server: checking…")
+        self.clock_label.setWordWrap(True)
+        row.addWidget(self.clock_label, stretch=1)
+        self.clock_refresh_button = QPushButton("Refresh")
+        self.clock_refresh_button.clicked.connect(self._refresh_clock_status)
+        row.addWidget(self.clock_refresh_button)
+        layout.addWidget(self.clock_frame)
+        self._apply_clock_status(ClockServerStatus("grey", "Clock server: checking…"))
 
     def _build_heartbeat_group(self) -> QGroupBox:
         saved = load_heartbeat_settings()
@@ -2704,7 +2732,13 @@ class MainWindow(QWidget):
         script_w, self.hb_script_browse = path_row(self.hb_script_edit, "Choose heartbeat.py")
         python_w, self.hb_python_browse = path_row(self.hb_python_edit, "Choose the Python executable")
         out_w, self.hb_out_browse = path_row(self.hb_out_edit, "Choose the heartbeat log folder", directory=True)
+        self.hb_clock_edit = QLineEdit(load_clock_script_path() or default_clock_script_path(saved.script_path))
+        self.hb_clock_edit.setToolTip(
+            "sleeve-clock.ps1 (in <Sleeve root>/zoom-scrape): used to show the clock server status.")
+        clock_w, self.hb_clock_browse = path_row(self.hb_clock_edit, "Choose sleeve-clock.ps1")
+        self.hb_clock_edit.textChanged.connect(lambda _t: self._on_clock_script_changed())
         form.addRow("heartbeat.py", script_w)
+        form.addRow("sleeve-clock.ps1", clock_w)
         form.addRow("Python (needs nidaqmx)", python_w)
         form.addRow("DAQ device", self.hb_device_edit)
         form.addRow("LED line", self.hb_led_edit)
@@ -2775,7 +2809,54 @@ class MainWindow(QWidget):
         self.heartbeat_timer.start(2000)
         self.heartbeat_job_timer = QTimer(self)
         self.heartbeat_job_timer.timeout.connect(self._poll_heartbeat_job)
+        self.clock_timer = QTimer(self)
+        self.clock_timer.timeout.connect(self._refresh_clock_status)
+        self.clock_timer.start(30000)   # each check starts PowerShell (~1 s of CPU): keep it rare while recording
+        self.clock_poll_timer = QTimer(self)
+        self.clock_poll_timer.timeout.connect(self._poll_clock_job)
         self._refresh_heartbeat_display()
+        self._refresh_clock_status()
+
+    def _clock_script_path(self) -> str:
+        text = self.hb_clock_edit.text().strip()
+        return text or default_clock_script_path(self.hb_script_edit.text().strip())
+
+    def _on_clock_script_changed(self) -> None:
+        try:
+            save_clock_script_path(self.hb_clock_edit.text().strip())
+        except OSError as exc:
+            print("Could not save the clock script setting:", exc)
+
+    def _refresh_clock_status(self) -> None:
+        """Start one status call on the worker thread; skipped while the previous one is still running."""
+        if self._clock_job is not None:
+            return
+        path = self._clock_script_path()
+        self._clock_job = self._clock_pool.submit(run_clock_server_status, path)
+        self.clock_poll_timer.start(100)
+
+    def _poll_clock_job(self) -> None:
+        job = self._clock_job
+        if job is None or not job.done():
+            return
+        self.clock_poll_timer.stop()
+        self._clock_job = None
+        try:
+            status = job.result()
+        except Exception as exc:  # noqa: BLE001
+            status = ClockServerStatus("grey", f"Clock server: status not available ({type(exc).__name__}: {exc})")
+        self._apply_clock_status(status)
+
+    def _apply_clock_status(self, status: ClockServerStatus) -> None:
+        background, foreground = self._HEARTBEAT_COLORS[status.level]
+        self.clock_label.setText(status.text)
+        self.clock_label.setToolTip(status.tooltip or status.text)
+        self.clock_frame.setStyleSheet(
+            "QFrame#clockFrame {"
+            f" background: {background}; border: 1px solid {foreground};"
+            " border-radius: 4px; }"
+            f"QLabel {{ color: {foreground}; font-weight: 600; }}"
+        )
 
     def _heartbeat_header(self, log_path) -> dict:
         if log_path is None:
@@ -2787,6 +2868,16 @@ class MainWindow(QWidget):
             if hdr:                      # cache only a successful read; the file may not exist yet
                 self._heartbeat_header_cache[key] = hdr
         return hdr or {}
+
+    def _heartbeat_log_summary(self, st, log_path):
+        """Pulses / last pulse / errors from the jsonl (incremental; totals restart when the run's pid changes)."""
+        if st.pid != self._heartbeat_log_pid:
+            self._heartbeat_log_reader.reset()
+            self._heartbeat_log_pid = st.pid
+        try:
+            return self._heartbeat_log_reader.poll(log_path)
+        except Exception:  # noqa: BLE001
+            return None
 
     def _refresh_heartbeat_status(self) -> None:
         """Every 2 s: is the heartbeat still alive (reads a small json + a pid check)."""
@@ -2810,15 +2901,17 @@ class MainWindow(QWidget):
         st = self._heartbeat_state
         log_path = None
         header = {}
+        summary = None
         if st is not None and self._heartbeat_job is None:
             try:
                 log_path = self.heartbeat_controller.log_path()
             except Exception:  # noqa: BLE001
                 log_path = None
             header = self._heartbeat_header(log_path)
+            summary = self._heartbeat_log_summary(st, log_path)
         color, text = heartbeat_status_for(
             self._heartbeat_job_kind, st, header, log_path, self._heartbeat_error,
-            self._heartbeat_found_earlier)
+            self._heartbeat_found_earlier, summary)
         background, foreground = self._HEARTBEAT_COLORS[color]
         self.heartbeat_label.setText(text)
         self.heartbeat_label.setToolTip(self._heartbeat_error or text)
@@ -2852,7 +2945,7 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "Heartbeat settings", msg)
             return
         try:
-            save_heartbeat_settings(settings)
+            save_heartbeat_settings(settings, clock_script_path=self.hb_clock_edit.text().strip())
         except OSError as exc:
             print("Could not save heartbeat settings:", exc)
         self._heartbeat_error = ""
@@ -2933,6 +3026,9 @@ class MainWindow(QWidget):
         self._auto_setup_pool.shutdown(wait=False, cancel_futures=True)
         # The heartbeat is deliberately NOT stopped here: it runs detached and outlives this window.
         self.heartbeat_timer.stop()
+        self.clock_timer.stop()
+        self.clock_poll_timer.stop()
+        self._clock_pool.shutdown(wait=False, cancel_futures=True)
         self.heartbeat_job_timer.stop()
         self._heartbeat_pool.shutdown(wait=False)
         try:

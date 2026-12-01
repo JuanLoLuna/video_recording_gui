@@ -58,7 +58,68 @@ class StatusText(unittest.TestCase):
         self.assertEqual(hs.stop_summary(StopResult(False, message="did not exit")), "did not exit")
 
 
+def summ(**kw):
+    from backend.heartbeat_log import HeartbeatLogSummary
+    return HeartbeatLogSummary(**kw)
+
+
+class PulseText(unittest.TestCase):
+    def test_green_with_pulses(self):
+        c, t = hs.status_for(None, STATE, HEADER, None, summary=summ(pulses=5, seconds_since_last_pulse=3))
+        self.assertEqual(c, "green")
+        self.assertIn("line Dev1/port0/line0", t)
+        self.assertIn("· 5 pulses · last 3 s ago", t)
+
+    def test_errors_orange(self):
+        c, t = hs.status_for(None, STATE, HEADER, None, summary=summ(
+            pulses=1, seconds_since_last_pulse=3, errors=2, last_error="segment 0: boom"))
+        self.assertEqual(c, "orange")
+        self.assertIn("2 errors (last: segment 0: boom)", t)
+
+    def test_stale_pulse_orange_threshold(self):
+        ok = hs.status_for(None, STATE, HEADER, None, summary=summ(pulses=1, seconds_since_last_pulse=29))
+        late = hs.status_for(None, STATE, HEADER, None, summary=summ(pulses=1, seconds_since_last_pulse=30))
+        self.assertEqual(ok[0], "green")                  # 2 x 12 + 5 = 29 s
+        self.assertEqual(late[0], "orange")
+        self.assertIn("no pulse for 30 s", late[1])
+
+    def test_threshold_uses_state_settings_without_header(self):
+        c, _ = hs.status_for(None, STATE, {}, None, summary=summ(pulses=1, seconds_since_last_pulse=18))
+        self.assertEqual(c, "orange")                     # state max 6 s -> 17 s
+
+    def test_no_pulse_yet_and_line3(self):
+        _, t = hs.status_for(None, STATE, HEADER, None, summary=summ())
+        self.assertIn("0 pulses · no pulse yet", t)
+        c, t = hs.status_for(None, STATE, HEADER, None, summary=summ(pulses=1, seconds_since_last_pulse=1,
+                                                                    line3_state="down"))
+        self.assertEqual(c, "orange")
+
+    def test_found_earlier_note_stays_last(self):
+        _, t = hs.status_for(None, STATE, HEADER, None, found_earlier=True,
+                             summary=summ(pulses=2, seconds_since_last_pulse=1))
+        self.assertTrue(t.endswith("(found running, started by an earlier GUI session)"))
+        self.assertIn("2 pulses", t)
+
+    def test_no_summary_unchanged(self):
+        self.assertNotIn("pulse", hs.status_for(None, STATE, HEADER, None)[1])
+
+
 class SettingsFile(unittest.TestCase):
+    def test_clock_path_backward_compatible(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.json"
+            hs.save_settings(HeartbeatSettings(device="D"), p)           # no clock field requested
+            self.assertEqual(hs.load_clock_script_path(p), "")
+            hs.save_clock_script_path("C:/x/sleeve-clock.ps1", p)
+            self.assertEqual(hs.load_clock_script_path(p), "C:/x/sleeve-clock.ps1")
+            self.assertEqual(hs.load_settings(p).device, "D")
+            hs.save_settings(HeartbeatSettings(device="E"), p)           # keeps the clock path
+            self.assertEqual(hs.load_clock_script_path(p), "C:/x/sleeve-clock.ps1")
+            hs.save_settings(HeartbeatSettings(device="E"), p, clock_script_path="")
+            self.assertEqual(hs.load_clock_script_path(p), "")
+            self.assertEqual(hs.load_clock_script_path(Path(d) / "none.json"), "")
+
+
     def test_round_trip_and_missing_file(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "sub" / "s.json"
@@ -115,6 +176,36 @@ class WindowWithHeartbeat(unittest.TestCase):
                 w.close()
             ctrl.stop.assert_not_called()
             ctrl.start.assert_not_called()
+
+    def test_reattach_then_button_stops_instead_of_starting(self):
+        from gui.main import MainWindow
+        QApplication.instance() or QApplication([])
+        st = HeartbeatState(pid=4321, argv=[], settings=HeartbeatSettings(max_interval_s=3.0).to_dict(),
+                            out_dir="/o", console_log="", started_wall_iso="2026-12-01T14:02:11+00:00")
+        ctrl = mock.Mock()
+        ctrl.running.return_value = st
+        ctrl.log_path.return_value = None
+        with mock.patch("gui.main.HeartbeatController", return_value=ctrl), \
+                mock.patch("gui.main.load_heartbeat_settings", return_value=HeartbeatSettings()), \
+                mock.patch("gui.main.run_clock_server_status") as clock:
+            clock.return_value = __import__("backend.clock_server_status", fromlist=["x"]).ClockServerStatus(
+                "orange", "Clock server: up (test)", "tip")
+            w = MainWindow()
+            try:
+                ctrl.start.assert_not_called()
+                self.assertEqual(w.heartbeat_button.text(), "Stop heartbeat")
+                w.heartbeat_button.click()
+                self.assertEqual(w._heartbeat_job_kind, "stopping")
+                w._heartbeat_job.result(timeout=5)
+                ctrl.stop.assert_called_once()
+                ctrl.start.assert_not_called()
+                # clock strip: filled from the worker thread's result
+                w._clock_job.result(timeout=5)
+                w._poll_clock_job()
+                self.assertEqual(w.clock_label.text(), "Clock server: up (test)")
+                self.assertEqual(w.clock_label.toolTip(), "tip")
+            finally:
+                w.close()
 
 
 if __name__ == "__main__":
