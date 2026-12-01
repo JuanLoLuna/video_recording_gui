@@ -103,7 +103,7 @@ the "Clock server" strip (it also refreshes by itself every 30 s).
 ## 3. Pulses in the heartbeat strip (3 min)
 Start the heartbeat from the GUI (2 s / 4 s as in part 1) and wait about a minute.
 - [ ] The strip ends with "· N pulses · last X s ago"; X goes back to 0 at each LED blink.
-- [ ] N matches the log: `(Select-String '"rec": "pulse"' <newest heartbeat_*.jsonl>).Count`
+- [ ] N matches the log: `(Select-String '"rec":"pulse"' <newest heartbeat_*.jsonl>).Count`
       (it may be 1 ahead or behind if a pulse comes while you look).
 - [ ] Close and reopen the GUI: the strip says "found running" and N continues (not back to 0).
 
