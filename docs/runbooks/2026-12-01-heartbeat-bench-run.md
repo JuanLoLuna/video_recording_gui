@@ -8,10 +8,9 @@ the kill) with the LED in view, and one sleeve recording whose ADC channel carri
 
 ## Before you start (5 min)
 - [ ] video_recording_gui on `workstream/satellite-video-acquisition`, `git pull`.
-- [ ] Sleeve on `subtask/satellite-video-acquisition-3-s1` (heartbeat stop event; or `main` once pull request
-      70 is merged).
+- [ ] Sleeve on `main`, `git pull` (has the heartbeat stop event since pull request 70 was merged on 2026-12-01).
 - [ ] Wiring: the heartbeat DAQ line (default `Dev1/port0/line0`) drives the LED **and** the sleeve ADC
-      channel, as on the phone-offset rig. Write down the ADC channel: `ch____` (decision D3).
+      channel, as on the phone-offset rig. Write down the ADC channel: `ch____` (decision D3). Either polarity works: the analysis detects whether the pulse goes up or down on the ADC (`--polarity auto`); note it if you know it.
 - [ ] The LED is in view of every camera you record with, not covered by a hand or the sleeve.
 - [ ] The clock server strip in the GUI is green, and the phone (Sleeve app) is connected to it
       (the strip lists its address among the clients).
