@@ -21,6 +21,23 @@ HEADER = {"rec": "header", "sink": {"line": "Dev1/port0/line0"},
           "config": {"min_interval_s": 8.0, "max_interval_s": 12.0}}
 
 
+class ErrorInStrip(unittest.TestCase):
+    def test_start_error_shows_console_tail_in_the_strip(self):
+        err = ("heartbeat exited with code 3 (another heartbeat is already running). Console tail:\n"
+               + "\n".join("line %d" % i for i in range(1, 10)))
+        color, text = hs.status_for(None, None, error=err)
+        self.assertEqual(color, hs.RED)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "Heartbeat error: heartbeat exited with code 3 "
+                                   "(another heartbeat is already running).")
+        self.assertEqual([ln.strip() for ln in lines[1:]], ["line %d" % i for i in range(4, 10)])
+
+    def test_one_line_error_stays_one_line(self):
+        self.assertEqual(hs.error_text("could not check the heartbeat: boom"),
+                         "Heartbeat error: could not check the heartbeat: boom")
+        self.assertEqual(hs.error_text("   "), "Heartbeat error")
+
+
 class StatusText(unittest.TestCase):
     def test_stopped(self):
         self.assertEqual(hs.status_for(None, None), ("grey", "Heartbeat: stopped"))
@@ -46,11 +63,10 @@ class StatusText(unittest.TestCase):
         _, text = hs.status_for(None, STATE, HEADER, None, found_earlier=True)
         self.assertIn("started by an earlier GUI session", text)
 
-    def test_error_is_red_first_line(self):
+    def test_error_is_red_with_its_details(self):
         colour, text = hs.status_for(None, None, error="boom\nconsole tail")
         self.assertEqual(colour, "red")
-        self.assertIn("boom", text)
-        self.assertNotIn("console tail", text)
+        self.assertEqual(text, "Heartbeat error: boom\n    console tail")
 
     def test_stop_summary(self):
         self.assertIn("stop record", hs.stop_summary(StopResult(True, stop_record=True)))

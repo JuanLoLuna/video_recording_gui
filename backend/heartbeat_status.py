@@ -98,6 +98,26 @@ def pulse_text(summary, max_interval: Optional[float]) -> tuple[str, bool]:
     return text, attention
 
 
+ERROR_TAIL_LINES = 6
+
+
+def error_text(error: str) -> str:
+    """The error as shown in the heartbeat strip: its first line, plus the last lines of the heartbeat's console
+    (start errors carry them after "Console tail:"), so the reason is visible where the heartbeat is shown."""
+    lines = [ln.strip() for ln in error.strip().splitlines()]
+    if not lines:
+        return "Heartbeat error"
+    tail = [ln for ln in lines[1:] if ln and ln != "Console tail:"][-ERROR_TAIL_LINES:]
+    return "\n".join(["Heartbeat error: %s" % error_first_line(error)] + ["    " + ln for ln in tail])
+
+
+def error_first_line(error: str) -> str:
+    """One line for the window's top status line (the details stay in the heartbeat strip)."""
+    lines = error.strip().splitlines()
+    first = lines[0].strip() if lines else "error"
+    return first[: -len("Console tail:")].rstrip() if first.endswith("Console tail:") else first
+
+
 def status_for(busy: Optional[str], state, header: Optional[dict] = None, log_path=None,
                error: str = "", found_earlier: bool = False, summary=None) -> tuple[str, str]:
     """(colour, text).  busy is None, 'starting' or 'stopping'.  summary: HeartbeatLogSummary or None."""
@@ -106,8 +126,7 @@ def status_for(busy: Optional[str], state, header: Optional[dict] = None, log_pa
     if busy == "stopping":
         return ORANGE, "Heartbeat: stopping…"
     if error:
-        first = error.strip().splitlines()[0] if error.strip() else error
-        return RED, "Heartbeat error: %s" % first
+        return RED, error_text(error)
     if state is not None:
         text = running_text(state, header, log_path, found_earlier)
         extra, attention = pulse_text(summary, max_interval_s(state, header))

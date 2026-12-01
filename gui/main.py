@@ -85,6 +85,7 @@ from backend.clock_server_status import (
 )
 from backend.heartbeat_log import HeartbeatLogReader
 from backend.heartbeat_status import (
+    error_first_line as heartbeat_error_first_line,
     load_clock_script_path,
     save_clock_script_path,
     load_settings as load_heartbeat_settings,
@@ -2976,13 +2977,13 @@ class MainWindow(QWidget):
             result = job.result()
         except HeartbeatError as exc:
             self._heartbeat_error = str(exc)
-            self.status_label.setText(f"Heartbeat: {exc}")
+            self.status_label.setText("Heartbeat: " + heartbeat_error_first_line(str(exc)) + " (details in the heartbeat strip)")
             self._heartbeat_state = self._safe_heartbeat_running()
             self._refresh_heartbeat_display()
             return
         except Exception as exc:  # noqa: BLE001
             self._heartbeat_error = f"{type(exc).__name__}: {exc}"
-            self.status_label.setText(f"Heartbeat: {self._heartbeat_error}")
+            self.status_label.setText("Heartbeat: " + heartbeat_error_first_line(self._heartbeat_error) + " (details in the heartbeat strip)")
             self._heartbeat_state = self._safe_heartbeat_running()
             self._refresh_heartbeat_display()
             return
