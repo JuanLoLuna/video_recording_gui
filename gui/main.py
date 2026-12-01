@@ -31,6 +31,9 @@ from PySide6.QtWidgets import (
     QFrame,
     QMessageBox,
     QFileDialog,
+    QGroupBox,
+    QSpinBox,
+    QFormLayout,
 )
 from PySide6.QtCore import QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -68,6 +71,20 @@ from backend.preview_diagnostics import (
     PreviewDiagnosticsAccumulator,
 )
 from backend.power_status import assess_power_safety, read_power_status
+from backend.heartbeat_process import (
+    HeartbeatController,
+    HeartbeatError,
+    HeartbeatSettings,
+    read_header as read_heartbeat_header,
+    validate as validate_heartbeat_settings,
+)
+from backend.heartbeat_status import (
+    load_settings as load_heartbeat_settings,
+    save_settings as save_heartbeat_settings,
+    settings_from_fields as heartbeat_settings_from_fields,
+    status_for as heartbeat_status_for,
+    stop_summary as heartbeat_stop_summary,
+)
 from backend.power_policy import PowerPolicyState, next_power_action
 from backend.recording_warnings import RecordingWarningTracker, format_duration_s
 from backend.recording_paths import SessionPaths, resolve_output_dir
@@ -253,6 +270,7 @@ class MainWindow(QWidget):
         self.open_power_settings_button.setVisible(sys.platform.startswith("win"))
         power_status_layout.addWidget(self.open_power_settings_button)
         layout.addWidget(self.power_status_frame)
+        self._build_heartbeat_strip(layout)
 
         # --- Recording integrity warning (dismissible; reappears on new issues) ---
         self.recording_warning_frame = QFrame()
@@ -300,6 +318,7 @@ class MainWindow(QWidget):
         self.choose_output_dir_button.clicked.connect(self.on_choose_output_dir_clicked)
         output_dir_row.addWidget(self.choose_output_dir_button)
         setup_inner.addLayout(output_dir_row)
+        setup_inner.addWidget(self._build_heartbeat_group())
 
         # --- Collapsible camera image tuning (Spinnaker GenICam) ---
         self._camera_tuning_expanded = False
@@ -764,6 +783,7 @@ class MainWindow(QWidget):
         self.power_status_timer.timeout.connect(self._refresh_power_status)
         self.power_status_timer.start(500)
         self._refresh_power_status()
+        self._init_heartbeat()
 
         # count manual sync pulses during a run
         self.manual_sync_count = 0
@@ -2609,6 +2629,299 @@ class MainWindow(QWidget):
             f"{pair_message}"
         )
 
+    # ------------------------------------------------------------------ heartbeat (Sleeve LED pulse script)
+    # The heartbeat runs detached and keeps running when this window closes (closeEvent does not stop it).
+    # Logic without Qt: backend/heartbeat_status.py; process control: backend/heartbeat_process.py.
+    _HEARTBEAT_COLORS = {
+        "grey": ("#f0f0f0", "#555"),
+        "green": ("#e8f5e9", "#2e7d32"),
+        "orange": ("#fff8e1", "#e65100"),
+        "red": ("#ffebee", "#b71c1c"),
+    }
+
+    def _build_heartbeat_strip(self, layout) -> None:
+        self.heartbeat_controller = HeartbeatController()
+        self._heartbeat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="heartbeat")
+        self._heartbeat_job: Future | None = None
+        self._heartbeat_job_kind: str | None = None      # "starting" / "stopping" while a job runs
+        self._heartbeat_state = None
+        self._heartbeat_error = ""
+        self._heartbeat_found_earlier = False
+        self._heartbeat_header_cache: dict = {}          # log path -> header dict
+        self.heartbeat_frame = QFrame()
+        self.heartbeat_frame.setObjectName("heartbeatFrame")
+        row = QHBoxLayout(self.heartbeat_frame)
+        row.setContentsMargins(8, 5, 8, 5)
+        self.heartbeat_label = QLabel("Heartbeat: stopped")
+        self.heartbeat_label.setWordWrap(True)
+        row.addWidget(self.heartbeat_label, stretch=1)
+        self.heartbeat_button = QPushButton("Start heartbeat")
+        self.heartbeat_button.clicked.connect(self._on_heartbeat_button_clicked)
+        row.addWidget(self.heartbeat_button)
+        layout.addWidget(self.heartbeat_frame)
+
+    def _build_heartbeat_group(self) -> QGroupBox:
+        saved = load_heartbeat_settings()
+        box = QGroupBox("Heartbeat")
+        form = QFormLayout(box)
+
+        def path_row(edit, title, directory=False):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.addWidget(edit, stretch=1)
+            b = QPushButton("Browse…")
+
+            def browse():
+                if directory:
+                    chosen = QFileDialog.getExistingDirectory(self, title, edit.text())
+                else:
+                    chosen, _ = QFileDialog.getOpenFileName(self, title, edit.text())
+                if chosen:
+                    edit.setText(chosen)
+            b.clicked.connect(browse)
+            h.addWidget(b)
+            return w, b
+
+        self.hb_script_edit = QLineEdit(saved.script_path)
+        self.hb_python_edit = QLineEdit(saved.python_exe)
+        self.hb_python_edit.setToolTip("The Python that runs heartbeat.py. It needs the nidaqmx package.")
+        self.hb_device_edit = QLineEdit(saved.device)
+        self.hb_led_edit = QLineEdit(saved.led_line)
+        self.hb_lines_spin = QSpinBox()
+        self.hb_lines_spin.setRange(1, 3)
+        self.hb_lines_spin.setValue(min(3, max(1, saved.lines_available)))
+        self.hb_line2_edit = QLineEdit(saved.line2)
+        self.hb_line3_edit = QLineEdit(saved.line3)
+        self.hb_min_spin = QDoubleSpinBox()
+        self.hb_max_spin = QDoubleSpinBox()
+        for sp, v in ((self.hb_min_spin, saved.min_interval_s), (self.hb_max_spin, saved.max_interval_s)):
+            sp.setRange(0.1, 3600.0)
+            sp.setDecimals(2)
+            sp.setSuffix(" s")
+            sp.setValue(v)
+        self.hb_out_edit = QLineEdit(saved.out_dir)
+        script_w, self.hb_script_browse = path_row(self.hb_script_edit, "Choose heartbeat.py")
+        python_w, self.hb_python_browse = path_row(self.hb_python_edit, "Choose the Python executable")
+        out_w, self.hb_out_browse = path_row(self.hb_out_edit, "Choose the heartbeat log folder", directory=True)
+        form.addRow("heartbeat.py", script_w)
+        form.addRow("Python (needs nidaqmx)", python_w)
+        form.addRow("DAQ device", self.hb_device_edit)
+        form.addRow("LED line", self.hb_led_edit)
+        form.addRow("Lines available", self.hb_lines_spin)
+        form.addRow("Line 2", self.hb_line2_edit)
+        form.addRow("Line 3", self.hb_line3_edit)
+        form.addRow("Min interval", self.hb_min_spin)
+        form.addRow("Max interval", self.hb_max_spin)
+        form.addRow("Log folder", out_w)
+        self.hb_lines_spin.valueChanged.connect(self._update_heartbeat_fields_enabled)
+        self._heartbeat_setting_widgets = [
+            self.hb_script_edit, self.hb_script_browse, self.hb_python_edit, self.hb_python_browse,
+            self.hb_device_edit, self.hb_led_edit, self.hb_lines_spin, self.hb_line2_edit,
+            self.hb_line3_edit, self.hb_min_spin, self.hb_max_spin, self.hb_out_edit, self.hb_out_browse,
+        ]
+        self._update_heartbeat_fields_enabled()
+        return box
+
+    def _heartbeat_settings_from_widgets(self) -> HeartbeatSettings:
+        return heartbeat_settings_from_fields({
+            "script_path": self.hb_script_edit.text().strip(),
+            "python_exe": self.hb_python_edit.text().strip(),
+            "device": self.hb_device_edit.text().strip(),
+            "led_line": self.hb_led_edit.text().strip(),
+            "lines_available": self.hb_lines_spin.value(),
+            "line2": self.hb_line2_edit.text().strip(),
+            "line3": self.hb_line3_edit.text().strip(),
+            "min_interval_s": self.hb_min_spin.value(),
+            "max_interval_s": self.hb_max_spin.value(),
+            "out_dir": self.hb_out_edit.text().strip(),
+        })
+
+    def _load_heartbeat_settings_into_widgets(self, s: HeartbeatSettings) -> None:
+        self.hb_script_edit.setText(s.script_path)
+        self.hb_python_edit.setText(s.python_exe)
+        self.hb_device_edit.setText(s.device)
+        self.hb_led_edit.setText(s.led_line)
+        self.hb_lines_spin.setValue(min(3, max(1, s.lines_available)))
+        self.hb_line2_edit.setText(s.line2)
+        self.hb_line3_edit.setText(s.line3)
+        self.hb_min_spin.setValue(s.min_interval_s)
+        self.hb_max_spin.setValue(s.max_interval_s)
+        self.hb_out_edit.setText(s.out_dir)
+
+    def _update_heartbeat_fields_enabled(self) -> None:
+        """Settings are locked while a heartbeat runs or a start/stop is in progress."""
+        locked = self._heartbeat_state is not None or self._heartbeat_job is not None
+        for w in self._heartbeat_setting_widgets:
+            w.setEnabled(not locked)
+        if not locked:
+            n = self.hb_lines_spin.value()
+            self.hb_line2_edit.setEnabled(n >= 2)
+            self.hb_line3_edit.setEnabled(n >= 3)
+
+    def _init_heartbeat(self) -> None:
+        """At start-up: pick up a heartbeat started by an earlier GUI session; never start another."""
+        try:
+            found = self.heartbeat_controller.running()
+        except Exception as exc:  # noqa: BLE001
+            found = None
+            self._heartbeat_error = f"could not check for a running heartbeat: {exc}"
+        if found is not None:
+            self._heartbeat_state = found
+            self._heartbeat_found_earlier = True
+            self._load_heartbeat_settings_into_widgets(HeartbeatSettings.from_dict(found.settings))
+        self.heartbeat_timer = QTimer(self)
+        self.heartbeat_timer.timeout.connect(self._refresh_heartbeat_status)
+        self.heartbeat_timer.start(2000)
+        self.heartbeat_job_timer = QTimer(self)
+        self.heartbeat_job_timer.timeout.connect(self._poll_heartbeat_job)
+        self._refresh_heartbeat_display()
+
+    def _heartbeat_header(self, log_path) -> dict:
+        if log_path is None:
+            return {}
+        key = str(log_path)
+        hdr = self._heartbeat_header_cache.get(key)
+        if hdr is None:
+            hdr = read_heartbeat_header(log_path)
+            if hdr:                      # cache only a successful read; the file may not exist yet
+                self._heartbeat_header_cache[key] = hdr
+        return hdr or {}
+
+    def _refresh_heartbeat_status(self) -> None:
+        """Every 2 s: is the heartbeat still alive (reads a small json + a pid check)."""
+        if self._heartbeat_job is not None:
+            return
+        try:
+            st = self.heartbeat_controller.running()
+        except Exception as exc:  # noqa: BLE001
+            self._heartbeat_error = f"could not check the heartbeat: {exc}"
+            self._refresh_heartbeat_display()
+            return
+        if st is None and self._heartbeat_state is not None:
+            self._heartbeat_error = (
+                f"the heartbeat (pid {self._heartbeat_state.pid}) is no longer running; it was not stopped "
+                "from this window. See its console log in the log folder.")
+            self._heartbeat_found_earlier = False
+        self._heartbeat_state = st
+        self._refresh_heartbeat_display()
+
+    def _refresh_heartbeat_display(self) -> None:
+        st = self._heartbeat_state
+        log_path = None
+        header = {}
+        if st is not None and self._heartbeat_job is None:
+            try:
+                log_path = self.heartbeat_controller.log_path()
+            except Exception:  # noqa: BLE001
+                log_path = None
+            header = self._heartbeat_header(log_path)
+        color, text = heartbeat_status_for(
+            self._heartbeat_job_kind, st, header, log_path, self._heartbeat_error,
+            self._heartbeat_found_earlier)
+        background, foreground = self._HEARTBEAT_COLORS[color]
+        self.heartbeat_label.setText(text)
+        self.heartbeat_label.setToolTip(self._heartbeat_error or text)
+        self.heartbeat_frame.setStyleSheet(
+            "QFrame#heartbeatFrame {"
+            f" background: {background}; border: 1px solid {foreground};"
+            " border-radius: 4px; }"
+            f"QLabel {{ color: {foreground}; font-weight: 600; }}"
+        )
+        busy = self._heartbeat_job is not None
+        self.heartbeat_button.setText("Stop heartbeat" if st is not None else "Start heartbeat")
+        self.heartbeat_button.setEnabled(not busy)
+        self._update_heartbeat_fields_enabled()
+
+    def _on_heartbeat_button_clicked(self) -> None:
+        if self._heartbeat_job is not None:
+            return
+        if self._heartbeat_state is not None:
+            self._stop_heartbeat()
+        else:
+            self._start_heartbeat()
+
+    def _start_heartbeat(self) -> None:
+        settings = self._heartbeat_settings_from_widgets()
+        errors = validate_heartbeat_settings(settings)
+        if errors:
+            msg = "Heartbeat not started:\n- " + "\n- ".join(errors)
+            self._heartbeat_error = "; ".join(errors)
+            self.status_label.setText(msg)
+            self._refresh_heartbeat_display()
+            QMessageBox.warning(self, "Heartbeat settings", msg)
+            return
+        try:
+            save_heartbeat_settings(settings)
+        except OSError as exc:
+            print("Could not save heartbeat settings:", exc)
+        self._heartbeat_error = ""
+        self._heartbeat_found_earlier = False
+        self._submit_heartbeat_job("starting", lambda: self.heartbeat_controller.start(settings))
+
+    def _stop_heartbeat(self, force: bool = False) -> None:
+        self._heartbeat_error = ""
+        self._submit_heartbeat_job(
+            "stopping", lambda: self.heartbeat_controller.stop(timeout_s=15, force=force))
+
+    def _submit_heartbeat_job(self, kind: str, fn) -> None:
+        """Run a blocking controller call (start waits up to ~3 s, stop up to 15 s) off the GUI thread."""
+        self._heartbeat_job_kind = kind
+        self._heartbeat_job = self._heartbeat_pool.submit(fn)
+        self.heartbeat_job_timer.start(100)
+        self._refresh_heartbeat_display()
+
+    def _poll_heartbeat_job(self) -> None:
+        job = self._heartbeat_job
+        if job is None or not job.done():
+            return
+        self.heartbeat_job_timer.stop()
+        kind = self._heartbeat_job_kind
+        self._heartbeat_job = None
+        self._heartbeat_job_kind = None
+        try:
+            result = job.result()
+        except HeartbeatError as exc:
+            self._heartbeat_error = str(exc)
+            self.status_label.setText(f"Heartbeat: {exc}")
+            self._heartbeat_state = self._safe_heartbeat_running()
+            self._refresh_heartbeat_display()
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._heartbeat_error = f"{type(exc).__name__}: {exc}"
+            self.status_label.setText(f"Heartbeat: {self._heartbeat_error}")
+            self._heartbeat_state = self._safe_heartbeat_running()
+            self._refresh_heartbeat_display()
+            return
+        if kind == "starting":
+            self._heartbeat_state = result
+            self._refresh_heartbeat_display()
+            return
+        # stopping
+        self._heartbeat_state = self._safe_heartbeat_running()
+        if result.stopped:
+            self.status_label.setText(heartbeat_stop_summary(result))
+            if result.stop_record is False:
+                self._heartbeat_error = heartbeat_stop_summary(result)
+            self._refresh_heartbeat_display()
+            return
+        self._refresh_heartbeat_display()
+        answer = QMessageBox.question(
+            self, "Heartbeat did not stop",
+            f"{result.message}\n\nForce-stop it? A forced stop kills the process, so the heartbeat log "
+            "will have NO \"stop\" record.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self._stop_heartbeat(force=True)
+        else:
+            self.status_label.setText(result.message)
+
+    def _safe_heartbeat_running(self):
+        try:
+            return self.heartbeat_controller.running()
+        except Exception:  # noqa: BLE001
+            return None
+
     def closeEvent(self, event):
         """Ensure all hardware and timers are properly stopped."""
         try:
@@ -2618,6 +2931,10 @@ class MainWindow(QWidget):
         self.reference_timer.stop()
         self._reference_pool.shutdown(wait=False, cancel_futures=True)
         self._auto_setup_pool.shutdown(wait=False, cancel_futures=True)
+        # The heartbeat is deliberately NOT stopped here: it runs detached and outlives this window.
+        self.heartbeat_timer.stop()
+        self.heartbeat_job_timer.stop()
+        self._heartbeat_pool.shutdown(wait=False)
         try:
             release_keep_awake()
         except Exception as e:
