@@ -42,6 +42,14 @@ class Parse(unittest.TestCase):
         self.assertIn("1 client (1.2.3.4)", r.text)
         self.assertIn("no clients", cs.parse_status(json.dumps(dict(BASE, clients=[])), 0).text)
 
+    def test_healthy_with_no_device_is_orange(self):
+        # At least one device is expected during a session: a healthy server with none is orange.
+        r = cs.parse_status(json.dumps(dict(BASE, clients=[])), 0)
+        self.assertEqual(r.level, "orange")
+        self.assertIn("no device connected (at least one expected)", r.text)
+        one = cs.parse_status(json.dumps(dict(BASE, clients=[{"address": "1.2.3.4"}])), 0)
+        self.assertEqual(one.level, "green")
+
     def test_red(self):
         r = cs.parse_status(json.dumps(dict(BASE, running=False, healthy=False)), 1)
         self.assertEqual(r.level, "red")
@@ -51,6 +59,26 @@ class Parse(unittest.TestCase):
         r = cs.parse_status("garbage", 0)
         self.assertEqual(r.level, "grey")
         self.assertIn("bad JSON", r.text)
+
+
+class ClientCount(unittest.TestCase):
+    def count(self, **over):
+        return cs.client_count(cs.parse_status(json.dumps(dict(BASE, **over)), 0))
+
+    def test_counts_running_clients(self):
+        self.assertEqual(self.count(clients=[]), 0)
+        self.assertEqual(self.count(clients=[{"address": "a"}]), 1)
+        self.assertEqual(self.count(clients=[{"address": "a"}, {"address": "b"}, {"address": "c"}]), 3)
+
+    def test_single_dict_and_non_dict_entries(self):
+        self.assertEqual(self.count(clients={"address": "a"}), 1)
+        self.assertEqual(self.count(clients=[{"address": "a"}, "junk", 7, None]), 1)
+
+    def test_none_when_not_running_or_no_data(self):
+        self.assertIsNone(self.count(running=False))
+        self.assertIsNone(cs.client_count(cs.ClockServerStatus("grey", "checking…")))
+        self.assertIsNone(cs.client_count(cs.parse_status("not json", 1)))
+        self.assertIsNone(cs.client_count(cs.run_status("x", platform="linux")))
 
 
 class Run(unittest.TestCase):

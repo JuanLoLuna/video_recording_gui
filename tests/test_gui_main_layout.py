@@ -101,6 +101,23 @@ class MainWindowLayoutTests(unittest.TestCase):
         window.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, qt_key, Qt.KeyboardModifier.NoModifier))
 
     # ------------------------------------------------------------------ chips
+    def test_clock_chip_shows_the_number_of_connected_devices(self):
+        from backend.clock_server_status import ClockServerStatus
+        w = self.window(("23227865", "Firefly", 32, 24))
+        chip = w.status_chips["clock"]
+        two = {"running": True, "clients": [{"address": "a"}, {"address": "b"}]}
+        w._apply_clock_status(ClockServerStatus("green", "t", data=two))
+        self.assertTrue(chip.chip_text.endswith("· 2 devices"), chip.chip_text)
+        self.assertEqual(chip.level, "ok")
+        w._apply_clock_status(ClockServerStatus("green", "t", data={"running": True, "clients": [{"address": "a"}]}))
+        self.assertTrue(chip.chip_text.endswith("· 1 device"), chip.chip_text)
+        w._apply_clock_status(ClockServerStatus("orange", "t", data={"running": True, "clients": []}))
+        self.assertTrue(chip.chip_text.endswith("· 0 devices"), chip.chip_text)
+        w._apply_clock_status(ClockServerStatus("grey", "Clock server: checking…"))
+        self.assertNotIn("device", chip.chip_text)
+        w._apply_clock_status(ClockServerStatus("red", "t", data={"running": False}))
+        self.assertNotIn("device", chip.chip_text)
+
     def test_chips_follow_the_state_the_detail_widgets_show(self):
         w = self.window(("23227865", "Firefly", 32, 24))
         chips = w.status_chips

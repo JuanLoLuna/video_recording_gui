@@ -45,6 +45,18 @@ def _as_list(v) -> list:
     return v if isinstance(v, list) else [v]
 
 
+def _client_dicts(d: dict) -> list:
+    return [c for c in _as_list(d.get("clients")) if isinstance(c, dict)]
+
+
+def client_count(status: "ClockServerStatus") -> Optional[int]:
+    """Number of devices connected to the clock server; None when unknown (not running or no status data)."""
+    d = status.data
+    if not d or not d.get("running"):
+        return None
+    return len(_client_dicts(d))
+
+
 def _grey(why: str) -> ClockServerStatus:
     return ClockServerStatus(GREY, "Clock server: status not available (%s)" % why)
 
@@ -85,7 +97,7 @@ def parse_status(stdout: str, returncode: int = 0) -> ClockServerStatus:
     tooltip = "\n".join(tip)
     if not d.get("running"):
         return ClockServerStatus(RED, "Clock server: NOT running", tooltip, d)
-    clients = [c for c in _as_list(d.get("clients")) if isinstance(c, dict)]
+    clients = _client_dicts(d)
     addrs = [str(c.get("address", "?")) for c in clients]
     parts = ["Clock server: up since %s (pid %s)" % (_clock(d.get("started")), d.get("pid", "?")),
              ("%d client%s (%s)" % (len(addrs), "" if len(addrs) == 1 else "s", ", ".join(addrs)))
@@ -100,6 +112,10 @@ def parse_status(stdout: str, returncode: int = 0) -> ClockServerStatus:
     if d.get("task_registered") is False or not d.get("task_state"):
         problems.append("task not registered")
     healthy = bool(d.get("healthy")) and returncode == 0
+    if healthy and not clients:
+        # At least one device (a phone or the camera computer) is expected during a session (Juan, 2026-12-01).
+        return ClockServerStatus(ORANGE, " · ".join(parts) + " · no device connected (at least one expected)",
+                                 tooltip, d)
     if healthy:
         return ClockServerStatus(GREEN, " · ".join(parts), tooltip, d)
     if not problems:

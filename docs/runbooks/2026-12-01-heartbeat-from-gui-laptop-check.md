@@ -111,7 +111,7 @@ Start the heartbeat from the GUI (2 s / 4 s as in part 1) and wait about a minut
 ## 4. Errors shown in the Heartbeat details (2 min)
 - [ ] With the GUI's heartbeat still running, start one by hand in a terminal: it exits with code 3 (nothing
       changes in the GUI). Stop the GUI's heartbeat, start one by hand, then press **Start heartbeat**: the
-      Heartbeat chip turns red (its details open by themselves when no other chip is open) and show the error **with the last console lines inside the details**; the status line under the action bar has one line ending "(details in the heartbeat strip)" (that is the app's own wording; it means the Heartbeat details). Stop the hand-started one with
+      Heartbeat chip turns red (its details open by themselves when no other chip is open) and show the error **with the last console lines inside the details**; the status line under the action bar has one line ending "(details: click the Heartbeat chip)". Stop the hand-started one with
       `python heartbeat.py --stop`.
 - [ ] Start from the GUI again, then end the heartbeat's python.exe in Task Manager: within a few seconds the
       Heartbeat chip turns red, "the heartbeat (pid …) is no longer running; it was not stopped from this window".

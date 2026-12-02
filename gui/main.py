@@ -72,6 +72,7 @@ from backend.heartbeat_process import (
 )
 from backend.clock_server_status import (
     ClockServerStatus,
+    client_count as clock_client_count,
     default_script_path as default_clock_script_path,
     run_status as run_clock_server_status,
 )
@@ -364,6 +365,7 @@ class MainWindow(QWidget):
         # Heartbeat and clock-server strips (details of the Heartbeat / Clock server chips).
         self._heartbeat_level = "off"
         self._clock_level = "off"
+        self._clock_clients = None  # devices connected to the clock server (None: unknown)
         self._preview_health_level = "ok"
         self._build_heartbeat_strip(details_layout)
 
@@ -1591,8 +1593,11 @@ class MainWindow(QWidget):
         states["heartbeat"] = (level, hb_text)
 
         level = self._clock_level
-        states["clock"] = (level, "Clock server: " + {
-            "ok": "ok", "warn": "check", "bad": "not running", "off": "unknown"}[level])
+        clock_text = "Clock server: " + {
+            "ok": "ok", "warn": "check", "bad": "not running", "off": "unknown"}[level]
+        if self._clock_clients is not None:
+            clock_text += " · %d device%s" % (self._clock_clients, "" if self._clock_clients == 1 else "s")
+        states["clock"] = (level, clock_text)
 
         states["disk"] = self._disk_state
 
@@ -3229,6 +3234,7 @@ class MainWindow(QWidget):
     def _apply_clock_status(self, status: ClockServerStatus) -> None:
         background, foreground = self._HEARTBEAT_COLORS[status.level]
         self._clock_level = _LEVEL_FROM_COLOR.get(status.level, "off")
+        self._clock_clients = clock_client_count(status)
         self.clock_label.setText(status.text)
         self.clock_label.setToolTip(status.tooltip or status.text)
         self.clock_frame.setStyleSheet(
