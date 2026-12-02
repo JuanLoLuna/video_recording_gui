@@ -25,6 +25,10 @@ Status: agreed 2026-12-01: D1 and D2 as recommended (Juan); D3 open until the be
      puts video on the laptop timeline, so only the sleeve side differs and the check isolates server.exe.
      The GUI's own frame times (`system_time`) are reported separately, outside the verdict: on
      recording_20261119_161122 they sit a median 98 ms before the LED-fitted times (spread 2.9 ms).
+     *Correction 2026-12-02:* that 98 ms came from a clock-pairing bug in the Sleeve fiducial tools (heartbeat
+     `wall_ns` paired with `w0_mono_ns` instead of `l1_mono_ns`; fixed in cajigaslab/Sleeve PR 74). With the fixed
+     tools the GUI frame times sit a median 6.4 ms (camera A) and 2.8 ms (camera B) AFTER the LED-fitted times on
+     that recording, and +10.4 / +8.5 ms in the 2026-12-01 bench run.
    - Pulses in blocks the tools REJECT are left out (counted in the report).
    - Pass when the two agree per pulse within the threshold D2, in both video files (before and after the
      GUI kill) and for every camera.
