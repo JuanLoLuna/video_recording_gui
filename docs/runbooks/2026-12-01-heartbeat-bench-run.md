@@ -12,23 +12,23 @@ the kill) with the LED in view, and one sleeve recording whose ADC channel carri
 - [ ] Wiring: the heartbeat DAQ line (default `Dev1/port0/line0`) drives the LED **and** the sleeve ADC
       channel, as on the phone-offset rig. Write down the ADC channel: `ch____` (decision D3). Either polarity works: the analysis detects whether the pulse goes up or down on the ADC (`--polarity auto`); note it if you know it.
 - [ ] The LED is in view of every camera you record with, not covered by a hand or the sleeve.
-- [ ] The clock server strip in the GUI is green, and the phone (Sleeve app) is connected to it
-      (the strip lists its address among the clients).
+- [ ] The **Clock server** chip in the GUI is green, and the phone (Sleeve app) is connected to it
+      (click the chip: the details list its address among the clients).
 - [ ] Save the clock server status:
       `powershell -ExecutionPolicy Bypass -File <sleeve-clock.ps1> status -Json > D:\bench\clock_status_before.json`
 
 ## Run (20 min)
-1. [ ] GUI → Setup & options → Heartbeat: min `2 s`, max `4 s`, log folder `D:\bench\heartbeat`.
-       **Start heartbeat**; the LED blinks every 2-4 s.
+1. [ ] GUI → **Settings…** → **Heartbeat** tab: min `2 s`, max `4 s`, log folder `D:\bench\heartbeat`.
+       Press **Start heartbeat** (top action bar); the LED blinks every 2-4 s.
 2. [ ] Phone: start the sleeve recording. Note the time: `____`
-3. [ ] GUI: detect the cameras, start preview, **Start Recording** (output folder `D:\bench\video_before`).
+3. [ ] GUI: detect the cameras, **Start preview**, **● Start recording** (output folder `D:\bench\video_before`, set in **Settings…** → **Recording**).
        Record **5 minutes**.
 4. [ ] Kill the GUI: Task Manager → End task on the **GUI's** python.exe (not the heartbeat's).
        Note the time to the second: `____` (this is `--kill-time`).
 5. [ ] Wait 30 s: the LED keeps blinking.
-6. [ ] Reopen the GUI: the heartbeat strip says "found running" and the pulse count continues.
-       Set the output folder to `D:\bench\video_after`, start preview, **Start Recording**. Record **5 minutes**.
-7. [ ] **Stop Recording** in the GUI. Phone: stop the sleeve recording.
+6. [ ] Reopen the GUI: click the **Heartbeat** chip; its details say "found running" and the pulse count continues.
+       Set the output folder to `D:\bench\video_after` (**Settings…** → **Recording**), **Start preview**, **● Start recording**. Record **5 minutes**.
+7. [ ] **■ Stop recording** in the GUI. Phone: stop the sleeve recording.
 8. [ ] GUI: **Stop heartbeat**; the status line says "the log ends with a stop record".
 9. [ ] `powershell -ExecutionPolicy Bypass -File <sleeve-clock.ps1> status -Json > D:\bench\clock_status_after.json`
 

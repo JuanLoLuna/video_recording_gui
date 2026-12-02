@@ -2896,14 +2896,16 @@ class MainWindow(QWidget):
                     )
 
             if age_value == "":
-                segments.append(f"{prefix}no new frame ({rendered_fps:.1f} displayed fps)")
+                health = f"no new frame ({rendered_fps:.1f} displayed fps)"
                 color = "#b71c1c"
             else:
                 age_ms = float(age_value)
-                segments.append(f"{prefix}{age_ms:.0f} ms, {rendered_fps:.1f} displayed fps")
+                health = f"{age_ms:.0f} ms, {rendered_fps:.1f} displayed fps"
                 color = "#2e7d32" if age_ms <= 250.0 else "#e65100"
+            segments.append(f"{prefix}{health}")
             if multi:
-                rt.tile.set_caption(f"{slot.label} — {segments[-1]}", color)
+                # The caption names the camera once (the prefix already holds its label).
+                rt.tile.set_caption(f"{slot.label} — {health}", color)
             if color == "#b71c1c" or (color == "#e65100" and worst_color == "#2e7d32"):
                 worst_color = color
             if frame_gaps or incomplete or errors:
@@ -3357,13 +3359,13 @@ class MainWindow(QWidget):
             result = job.result()
         except HeartbeatError as exc:
             self._heartbeat_error = str(exc)
-            self.status_label.setText("Heartbeat: " + heartbeat_error_first_line(str(exc)) + " (details in the heartbeat strip)")
+            self.status_label.setText("Heartbeat: " + heartbeat_error_first_line(str(exc)) + " (details: click the Heartbeat chip)")
             self._heartbeat_state = self._safe_heartbeat_running()
             self._refresh_heartbeat_display()
             return
         except Exception as exc:  # noqa: BLE001
             self._heartbeat_error = f"{type(exc).__name__}: {exc}"
-            self.status_label.setText("Heartbeat: " + heartbeat_error_first_line(self._heartbeat_error) + " (details in the heartbeat strip)")
+            self.status_label.setText("Heartbeat: " + heartbeat_error_first_line(self._heartbeat_error) + " (details: click the Heartbeat chip)")
             self._heartbeat_state = self._safe_heartbeat_running()
             self._refresh_heartbeat_display()
             return

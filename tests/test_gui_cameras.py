@@ -227,8 +227,10 @@ class MainWindowCameraTests(unittest.TestCase):
         text = window.preview_health_label.text()
         self.assertIn("Firefly #23227865", text)
         self.assertIn("Blackfly S #26134271", text)
-        for rt in window._slot_rt.values():
-            self.assertIn("displayed fps", rt.tile.caption.text())
+        for serial, rt in window._slot_rt.items():
+            caption = rt.tile.caption.text()
+            self.assertIn("displayed fps", caption)
+            self.assertEqual(caption.count(f"#{serial}"), 1, caption)  # camera named once
 
     def previewing(self, *specs):
         window = self.window(*specs)

@@ -35,23 +35,23 @@ Task "Two-camera setup #1" (sleeve_adl `docs/3d-setup-experiments.md` and
 **Light:**
 - One battery-powered infrared (IR) illuminator, in front of and above the subject, pointing
   down at the work area. Battery power means no mains flicker (measured < 0.5%).
-- Charge it before each session; the Auto setup button corrects a dimmer light, up to the
+- Charge it before each session; the **Auto setup cameras** button (Adjust image panel) corrects a dimmer light, up to the
   cameras' gain limits.
 - Optional later: a second light so the work area is lit from the front on both sides (~60°
   each side of the subject). After adding or moving a light, run the setup calibration again.
 
 ## 2. Every session
 
-1. **Detect, then Preview.** Both cameras start at the chosen settings: exposure 8 ms, auto
+1. **Detect cameras, then Start preview.** Both cameras start at the chosen settings: exposure 8 ms, auto
    exposure and auto gain off, gain 2.5 dB (Firefly) / 3.4 dB (Blackfly).
-2. **Read the calibration bar.**
+2. **Read the 3D pose chip** (top row of chips; click it to see the line and its **Calibrate…** button).
    - "3D pose: ready": the saved setup still applies (the app checks every 5 s that neither
      camera moved, against the reference boards). Skip the setup calibration.
-   - "camera moved", "no setup" or anything else: run the **setup calibration** (Calibrate →
-     setup, board A at its marked spot). Keep "Set camera brightness from board A first"
+   - "camera moved", "no setup" or anything else: run the **setup calibration** (**Calibrate…** in the action bar →
+     "2. Set up for this session…", board A at its marked spot). Keep "Set camera brightness from board A first"
      ticked: Capture setup then sets both cameras' brightness from board A before capturing,
      and Save setup stores each camera's reference-board brightness.
-3. **Auto setup cameras** (main window), with board A removed: each camera's gain is set so its
+3. **Auto setup cameras** (**Adjust image** panel in the main window), with board A removed: each camera's gain is set so its
    reference board reads as bright as at the last setup. Expect "OK" for both cameras.
 4. While steps 2 and 3 run, **stand clear** of the light's path to board A and to the
    reference boards: a shadow on a board skews the gains for the whole session.
@@ -61,6 +61,8 @@ Task "Two-camera setup #1" (sleeve_adl `docs/3d-setup-experiments.md` and
    trials). The pose model mixes up two people who are close together.
 
 ## 3. What the messages mean
+
+The Auto setup messages appear next to the **Auto setup cameras** button in the **Adjust image** panel.
 
 | Message | What to do |
 |---|---|

@@ -51,7 +51,7 @@ the difference; pulse-interval plot with the kill marked). Tested on synthetic l
 rig recording (video + heartbeat, no ADC). Gate: Juan reviews the test output.
 
 **Phase 4b: the bench run (Juan on the laptop, about 30 minutes).** Checklist written in Phase 4a:
-1. Clock server strip green; phone with the Sleeve app connected to it; the heartbeat line wired to the LED
+1. Clock server chip green; phone with the Sleeve app connected to it; the heartbeat line wired to the LED
    (in view of both cameras) and to the sleeve ADC channel (D3).
 2. GUI: start the heartbeat at 2-4 s (about 20 pulses a minute).
 3. Phone: start the sleeve recording. GUI: start the video recording. Record 5 minutes.
