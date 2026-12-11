@@ -31,8 +31,9 @@ DEFAULTS = {
     "satellite_address_router": "",
     "satellite_address": "192.168.50.10",      # always derived: the chosen network's address
     "output_dir": "C:/thalamus_recordings/satellite",
-    "serial": "4103305000",
-    "expected_fps": 15,
+    "serial": "ACA0382F",
+    "satellite_node_prefix": "webcam",   # satellite camera nodes are <prefix>1, <prefix>2, ... ("thorcam" for the Thorlabs cameras)
+    "expected_fps": 30,
     "clock_log_port": 50061,
     "clock_label": "",
     "receiver_address": "localhost:50070",
@@ -101,19 +102,25 @@ def normalize_settings(data: dict) -> dict:
     return merged
 
 
+def node_prefix(settings: dict) -> str:
+    """Prefix of the satellite camera node names (setting satellite_node_prefix, default "webcam")."""
+    return str(settings.get("satellite_node_prefix") or "").strip() or DEFAULTS["satellite_node_prefix"]
+
+
 def camera_list(settings: dict) -> list[dict]:
-    """The cameras to record, in order: [{"serial": str, "satellite_node": "thorcamN"}, ...].
+    """The cameras to record, in order: [{"serial": str, "satellite_node": "webcamN"}, ...].
     Uses settings["cameras"] when it holds at least one usable entry (a missing satellite_node becomes
-    thorcam<position>); otherwise ONE camera from the old "serial" key on "thorcam1"."""
+    <satellite_node_prefix><position>); otherwise ONE camera from the old "serial" key on <prefix>1."""
+    prefix = node_prefix(settings)
     out = []
     raw = settings.get("cameras")
     if isinstance(raw, list):
         for i, c in enumerate(raw, 1):
             if isinstance(c, dict) and str(c.get("serial") or "").strip():
-                node = str(c.get("satellite_node") or "").strip() or "thorcam%d" % i
+                node = str(c.get("satellite_node") or "").strip() or "%s%d" % (prefix, i)
                 out.append({"serial": str(c["serial"]).strip(), "satellite_node": node})
     if not out:
-        out = [{"serial": str(settings.get("serial") or DEFAULTS["serial"]), "satellite_node": "thorcam1"}]
+        out = [{"serial": str(settings.get("serial") or DEFAULTS["serial"]), "satellite_node": prefix + "1"}]
     return out
 
 
@@ -207,33 +214,34 @@ def parse_serials(text: str) -> list[str]:
 
 
 def validate_serials(text: str) -> Optional[str]:
-    """None when the camera serials are usable, else a short message: 1 to 4 serials, each 6 to 12 digits,
-    no duplicates."""
+    """None when the camera serials are usable, else a short message: 1 to 4 serials, each 6 to 12 letters or
+    digits (A-Z, a-z, 0-9), no duplicates (upper and lower case count as the same)."""
     serials = parse_serials(text)
     if not serials:
         return "enter at least one serial"
     if len(serials) > MAX_CAMERAS:
         return "at most %d cameras (got %d)" % (MAX_CAMERAS, len(serials))
     for s in serials:
-        if not (s.isascii() and s.isdigit()):
-            return "%r is not a serial (digits only)" % s
+        if not re.fullmatch(r"[A-Za-z0-9]+", s):
+            return "%r is not a serial (letters or digits only)" % s
         if not 6 <= len(s) <= 12:
-            return "%r: a serial has 6 to 12 digits" % s
-    dup = sorted({s for s in serials if serials.count(s) > 1})
+            return "%r: a serial has 6 to 12 letters or digits" % s
+    lower = [s.lower() for s in serials]
+    dup = sorted({s for s in serials if lower.count(s.lower()) > 1}, key=str.lower)
     if dup:
         return "duplicate serial %s" % ", ".join(dup)
     return None
 
 
-def cameras_from_serials(serials: list[str]) -> list[dict]:
-    return [{"serial": s, "satellite_node": "thorcam%d" % i} for i, s in enumerate(serials, 1)]
+def cameras_from_serials(serials: list[str], prefix: str = DEFAULTS["satellite_node_prefix"]) -> list[dict]:
+    return [{"serial": s, "satellite_node": "%s%d" % (prefix, i)} for i, s in enumerate(serials, 1)]
 
 
 def settings_updates(current: dict, network: str, address_cable: str, address_router: str,
                      output_dir: str, serials: Optional[list] = None) -> dict:
     """Keys of the Settings dialog that differ from `current` (normalised settings), ready for
     update_settings. When any connection key changes, all four are included (satellite_address derived).
-    `serials` (validated list) gives "cameras" (thorcam<i> nodes) and "serial" (= the first), only when the
+    `serials` (validated list) gives "cameras" (<satellite_node_prefix><i> nodes) and "serial" (= the first), only when the
     cameras differ from camera_list(current)."""
     if network not in NETWORKS:
         raise ValueError("unknown network %r" % network)
@@ -246,7 +254,7 @@ def settings_updates(current: dict, network: str, address_cable: str, address_ro
     if folder != current.get("output_dir"):
         out["output_dir"] = folder
     if serials is not None:
-        cams = cameras_from_serials(list(serials))
+        cams = cameras_from_serials(list(serials), node_prefix(current))
         if cams != camera_list(current):
             out["cameras"] = cams
             out["serial"] = cams[0]["serial"]

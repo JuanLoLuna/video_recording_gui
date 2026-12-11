@@ -106,7 +106,7 @@ class SettingsTests(unittest.TestCase):
     def test_default_values_and_helpers(self):
         d = wl.DEFAULTS
         self.assertEqual((d["satellite_address"], d["serial"], d["expected_fps"], d["clock_log_port"]),
-                         ("192.168.50.10", "4103305000", 15, 50061))
+                         ("192.168.50.10", "ACA0382F", 30, 50061))
         self.assertEqual(d["receiver_address"], "localhost:50070")
         self.assertEqual(wl.clock_log_url(d), "http://192.168.50.10:50061/")
         self.assertEqual(wl.certs_dir(d), wl.DEFAULT_CERTS)

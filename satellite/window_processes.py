@@ -33,11 +33,11 @@ def generate_receiver_config(template: dict, satellite_address: str,
                              port: int = SATELLITE_THALAMUS_PORT, cameras: Optional[list] = None) -> dict:
     """Copy of the template with "<satellite_address>:<port>" as the Address of every REMOTE node.
 
-    cameras: list of {"serial": ..., "satellite_node": "thorcamN"} in order (None = the template as it is,
+    cameras: list of {"serial": ..., "satellite_node": "webcamN" or "thorcamN"} in order (None = the template as it is,
     which is one camera).  Camera i (1-based) gets the REMOTE nodes "sat_cam<i>" (Node "<satellite_node>_h264")
     and "sat_cam<i>_preview" (Node "<satellite_node>"), and one storage Sources entry "sat_cam<i>".  The
     template stays one-camera: extra cameras are clones of its "sat_cam1" / "sat_cam1_preview" nodes and of
-    the first Sources entry (same flags).  With one camera on "thorcam1" the result is the plain template copy."""
+    the first Sources entry (same flags).  With one camera on the template's node the result is the plain template copy."""
     cfg = copy.deepcopy(template)
     for node in cfg.get("nodes", []):
         if node.get("type") == "REMOTE":

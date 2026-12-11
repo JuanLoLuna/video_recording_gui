@@ -23,8 +23,8 @@ the next recording uses the new folder; a new satellite address is used by the c
 immediately, the receiver config is regenerated, and a receiver Thalamus started by this window is stopped
 and started again with it (in a worker; the window reconnects).  A receiver that was already running
 (not started here) keeps the old address; the window says so in orange.  The same holds for the camera
-serials: "Camera serials (in order)" takes 1 to 4 serials (6 to 12 digits each, no duplicates, separated
-by commas); camera i is satellite node thorcam<i>.  A changed list saves "cameras" and "serial" (= the
+serials: "Camera serials (in order)" takes 1 to 4 serials (6 to 12 letters or digits each, no duplicates, separated
+by commas); camera i is satellite node <satellite_node_prefix><i> (webcam1, webcam2, ...; thorcam<i> for the Thorlabs cameras).  A changed list saves "cameras" and "serial" (= the
 first) in the same atomic write and regenerates the receiver config and restarts the receiver exactly like
 a new address (orange warning when the receiver was not started here).  Everything else below is
 edited in the file only.  --screenshot-settings PATH opens the dialog, saves a picture of it and quits.
@@ -42,12 +42,14 @@ Settings: satellite/configs/window.local.json (git-ignored; created with these d
                      "router" when present else the first (the label is shown in the status line)
   output_dir         folder that receives the finished recordings                        "C:/thalamus_recordings/satellite"
   serial             satellite camera serial, used in file names (sat<serial>); with "cameras" it is
-                     kept equal to the first camera's serial                                "4103305000"
-  cameras            list of {"serial": "...", "satellite_node": "thorcamN"}, one entry per camera, ONE
+                     kept equal to the first camera's serial                                "ACA0382F"
+  satellite_node_prefix  names of the satellite camera nodes: <prefix>1, <prefix>2, ...; "thorcam" for the
+                     Thorlabs cameras                                                    "webcam"
+  cameras            list of {"serial": "...", "satellite_node": "webcamN"}, one entry per camera, ONE
                      recording with all of them (camera i = receiver nodes sat_cam<i> / sat_cam<i>_preview).
-                     Missing = one camera built from "serial" on thorcam1.  The picture and frames/s still
+                     Missing = one camera built from "serial" on <prefix>1.  The picture and frames/s still
                      show camera 1.
-  expected_fps       frame rate the stream check compares against                        15
+  expected_fps       frame rate the stream check compares against                        30
   receiver_address   gRPC address of the receiver Thalamus on this laptop                "localhost:50070"
   certs_dir          folder with ca.pem, thalamus.internal.pem, thalamus.internal-key.pem;
                      "" = satellite/certs
@@ -573,11 +575,12 @@ def build_settings_dialog(settings: dict, parent=None):
             row3 = QHBoxLayout()
             row3.addWidget(QLabel("Camera serials (in order)"))
             self.serials = QLineEdit(", ".join(c["serial"] for c in wl.camera_list(settings)))
-            self.serials.setPlaceholderText("e.g. 4103305000, 4103513944")
+            self.serials.setPlaceholderText("e.g. ACA0382F, 5D87D76F")
             self.serials.textChanged.connect(self.check)
             row3.addWidget(self.serials, 1)
             cl.addLayout(row3)
-            hint = QLabel("camera 1 = satellite node thorcam1, camera 2 = thorcam2, ...")
+            pre = wl.node_prefix(settings)
+            hint = QLabel("camera 1 = satellite node %s1, camera 2 = %s2, ..." % (pre, pre))
             hint.setStyleSheet("color: #777;")
             cl.addWidget(hint)
             lay.addWidget(box3)

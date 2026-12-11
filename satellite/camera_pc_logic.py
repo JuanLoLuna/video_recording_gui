@@ -28,7 +28,9 @@ DEFAULT_SETTINGS = {
     "laptop_address_router": "",
     "use_cable": True,               # ping the laptop over the cable (Settings: on/off; the address is kept when off)
     "use_router": True,              # ping the laptop over the router (only when its address is set)
-    "camera_nodes": [],              # camera nodes to switch on; [] = every THORCAM node in the satellite config
+    "camera_nodes": [],              # camera nodes to switch on; [] = every camera node (THORCAM, WEBCAM, FFMPEG) in the config
+    "satellite_config": "configs/satellite_webcam.json",   # relative to satellite/; "configs/satellite_thorcam.json" = Thorlabs cameras
+    "webcam_controls": {"exposure_dynamic_framerate": 0, "auto_exposure": 3},   # v4l2-ctl controls set on every WEBCAM before capture
     "thalamus_port": 50050,
     "clock_log_port": 50061,
     "certs_dir": "~/certs",
@@ -139,11 +141,15 @@ def thalamus_command(launch_script: Path) -> list[str]:
     return ["bash", str(launch_script)]
 
 
-def thalamus_env(settings: dict, python: str = sys.executable, base: Optional[dict] = None) -> dict:
+def thalamus_env(settings: dict, python: str = sys.executable, base: Optional[dict] = None,
+                 config: Optional[Path] = None) -> dict:
     """Env of the camera Thalamus child: THALAMUS_PYTHON (launch_satellite.sh otherwise picks an old venv),
     THALAMUS_PORT and THALAMUS_CERTS from the settings; QT_QPA_PLATFORM=offscreen unless the Thalamus window
-    is wanted (then it is removed, since this process may have set it)."""
+    is wanted (then it is removed, since this process may have set it).  config: THALAMUS_CONFIG (the resolved
+    webcam config); None = launch_satellite.sh's own default."""
     env = dict(os.environ if base is None else base)
+    if config is not None:
+        env["THALAMUS_CONFIG"] = str(config)
     env["THALAMUS_PYTHON"] = str(python)
     env["THALAMUS_PORT"] = str(int(settings["thalamus_port"]))
     env["THALAMUS_CERTS"] = str(expand(settings["certs_dir"]))
@@ -229,20 +235,30 @@ def laptop_state(label: str, address: str, row: Optional[dict], now_mono_ns: int
 
 
 # ---------------------------------------------------------------- cameras
-SATELLITE_CONFIG = _HERE / "configs" / "satellite_thorcam.json"
+CAMERA_NODE_TYPES = ("THORCAM", "WEBCAM", "FFMPEG")
+SATELLITE_CONFIG = _HERE / "configs" / "satellite_webcam.json"      # default of the satellite_config setting
 
 
-def thorcam_nodes(config: dict) -> list[str]:
-    """Names of the THORCAM (camera) nodes in a satellite Thalamus config, in file order."""
-    return [n["name"] for n in config.get("nodes", []) if n.get("type") == "THORCAM" and n.get("name")]
+def satellite_config_path(settings: dict) -> Path:
+    """The satellite Thalamus config chosen by the satellite_config setting (relative to satellite/)."""
+    p = Path(os.path.expanduser(str(settings.get("satellite_config") or DEFAULT_SETTINGS["satellite_config"])))
+    return p if p.is_absolute() else _HERE / p
+
+
+def camera_node_names(config: dict) -> list[str]:
+    """Names of the camera nodes (types THORCAM, WEBCAM, FFMPEG) in a satellite Thalamus config, in file order."""
+    return [n["name"] for n in config.get("nodes", []) if n.get("type") in CAMERA_NODE_TYPES and n.get("name")]
+
+
+thorcam_nodes = camera_node_names      # old name
 
 
 def camera_nodes(settings: dict, config: Optional[dict]) -> list[str]:
-    """Camera nodes this window switches on: the camera_nodes setting if set, else every THORCAM node in the
+    """Camera nodes this window switches on: the camera_nodes setting if set, else every camera node in the
     config, else ["thorcam1"] (old single-camera setting camera_node is honoured too)."""
     if settings.get("camera_nodes"):
         return [str(n) for n in settings["camera_nodes"]]
-    found = thorcam_nodes(config or {})
+    found = camera_node_names(config or {})
     if found:
         return found
     return [str(settings.get("camera_node") or "thorcam1")]
@@ -387,7 +403,8 @@ def _logger_row(state: dict, has_servers: bool) -> tuple[str, str, str]:
 def status_rows(thalamus: dict, logger: dict, nodes: list[str], camera_states: dict, connected: bool,
                 laptops: list[dict], settings: dict, addresses: list, fps: Optional[dict] = None,
                 gaps: Optional[dict] = None, note: Optional[str] = None,
-                settings_warning: Optional[str] = None) -> list[tuple[str, str, str]]:
+                settings_warning: Optional[str] = None,
+                webcam_problems: Optional[list] = None) -> list[tuple[str, str, str]]:
     """Rows [(label, level, text)] of the satellite window's status panel.
     thalamus/logger: window_processes.Service.ensure dicts; nodes: camera nodes; camera_states: node ->
     True/False/None; connected: control connection up; laptops: laptop_state dicts; fps: node -> frames/s for
@@ -434,6 +451,8 @@ def status_rows(thalamus: dict, logger: dict, nodes: list[str], camera_states: d
         rows.append(("Laptop (%s)" % l["label"], level, text))
     compact = addresses_compact(addresses)
     rows.append(("This computer", GREEN if compact else ORANGE, compact or "no IPv4 address found"))
+    for prob in webcam_problems or []:
+        rows.append(("Webcam", RED, prob))
     if note:
         rows.append(("Note", ORANGE, note))
     if settings_warning:
@@ -448,8 +467,9 @@ def overall_status(rows: list, n_cameras: int = 1) -> tuple[str, str]:
 
 
 def detail_items(thalamus: dict, logger: dict, control_error: Optional[str], clock_error: Optional[str],
-                 settings_warning: Optional[str]) -> list[tuple[str, Optional[str]]]:
+                 settings_warning: Optional[str], webcam_errors: Optional[list] = None) -> list[tuple[str, Optional[str]]]:
     """(label, message) candidates for the Details section (see sp.detail_lines): errors, most important first."""
     return [("Camera Thalamus", (thalamus or {}).get("error")), ("Cameras", control_error),
+            ("Webcams", "; ".join(webcam_errors) if webcam_errors else None),
             ("Clock logger", (logger or {}).get("error")), ("Clock log", clock_error),
             ("Settings", settings_warning)]

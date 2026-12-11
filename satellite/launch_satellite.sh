@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Start Thalamus on the SATELLITE computer (Linux), the way Jarl set it up on 2026-10-09:
-# thalamus-contrib loaded (-C, gives the THORCAM node for the Thorlabs DCC1240 / IDS UI-124xSE-M),
+# thalamus-contrib loaded (-C, gives the THORCAM node for the Thorlabs DCC1240 / IDS UI-124xSE-M and the
+# WEBCAM node for USB webcams such as the Logitech C920),
 # gRPC open to the network (--open) and encrypted with TLS client certificates.
 #
 # Settings (environment variables, all optional):
 #   THALAMUS_PYTHON   python to use. Default: ~/venv-thalamus (Jarl's, Thalamus 1.0.53 + thalamus-contrib 0.0.12),
 #                     else the conda env THALAMUS_CONDA_ENV (default "thalamus"), else ~/thalamus_venv.
 #   THALAMUS_CONFIG   config file. Default: configs/satellite_thorcam.json next to this script.
+#                     For the two Logitech C920 webcams use configs/satellite_webcam.json: it names each webcam by
+#                     serial ("Serial"), which Thalamus does not understand. The satellite camera computer window
+#                     (camera_pc_window.py) resolves it to /dev/videoN with webcam_setup.py, writes
+#                     configs/satellite_webcam.local.json and passes THALAMUS_CONFIG=that file. By hand:
+#                       python3 satellite/webcam_setup.py satellite/configs/satellite_webcam.json \
+#                           satellite/configs/satellite_webcam.local.json
+#                       THALAMUS_CONFIG=satellite/configs/satellite_webcam.local.json satellite/launch_satellite.sh
 #   THALAMUS_CERTS    folder with ca.pem, thalamus.internal.pem, thalamus.internal-key.pem. Default: ~/certs.
 #                     If it is missing, Thalamus starts WITHOUT encryption and a warning is printed.
 #   THALAMUS_PORT     gRPC port (default 50050, as Jarl used; user-interface port is PORT+1).

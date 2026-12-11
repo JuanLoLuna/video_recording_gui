@@ -1,0 +1,60 @@
+{
+  "nodes": [
+    {
+      "name": "webcam1",
+      "type": "WEBCAM",
+      "Running": false,
+      "Serial": "ACA0382F",
+      "Format": {
+        "width": 1280,
+        "height": 720,
+        "frame_rate": 30,
+        "format": "MJPEG"
+      }
+    },
+    {
+      "name": "webcam1_h264",
+      "type": "MEDIA_CONVERTER",
+      "Source": "webcam1",
+      "Video Format": "H264",
+      "Video Quality": 5,
+      "Quantization": 23,
+      "Video Width": 0,
+      "Video Height": 0,
+      "Complete Frames": false,
+      "Audio Format": "Passthrough",
+      "Audio Bit Rate": 0,
+      "Audio Sample Rate": 0,
+      "Audio Index": -1,
+      "View": false
+    },
+    {
+      "name": "webcam2",
+      "type": "WEBCAM",
+      "Running": false,
+      "Serial": "5D87D76F",
+      "Format": {
+        "width": 1280,
+        "height": 720,
+        "frame_rate": 30,
+        "format": "MJPEG"
+      }
+    },
+    {
+      "name": "webcam2_h264",
+      "type": "MEDIA_CONVERTER",
+      "Source": "webcam2",
+      "Video Format": "H264",
+      "Video Quality": 5,
+      "Quantization": 23,
+      "Video Width": 0,
+      "Video Height": 0,
+      "Complete Frames": false,
+      "Audio Format": "Passthrough",
+      "Audio Bit Rate": 0,
+      "Audio Sample Rate": 0,
+      "Audio Index": -1,
+      "View": false
+    }
+  ]
+}

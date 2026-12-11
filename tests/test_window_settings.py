@@ -57,29 +57,29 @@ class MigrationTests(unittest.TestCase):
 class CameraListTests(unittest.TestCase):
     def test_default_from_serial_key(self):
         s = wl.normalize_settings({"serial": "777"})
-        self.assertEqual(s["cameras"], [{"serial": "777", "satellite_node": "thorcam1"}])
+        self.assertEqual(s["cameras"], [{"serial": "777", "satellite_node": "webcam1"}])
         self.assertEqual(s["serial"], "777")
         self.assertEqual(wl.normalize_settings({})["cameras"],
-                         [{"serial": wl.DEFAULTS["serial"], "satellite_node": "thorcam1"}])
+                         [{"serial": wl.DEFAULTS["serial"], "satellite_node": "webcam1"}])
 
     def test_two_cameras_keep_order_and_first_serial_wins(self):
         s = wl.normalize_settings({"serial": "old", "cameras": [
             {"serial": 111, "satellite_node": "thorcam1"}, {"serial": "222"}]})
         self.assertEqual(s["cameras"], [{"serial": "111", "satellite_node": "thorcam1"},
-                                        {"serial": "222", "satellite_node": "thorcam2"}])
+                                        {"serial": "222", "satellite_node": "webcam2"}])
         self.assertEqual(s["serial"], "111")
 
     def test_unusable_cameras_fall_back_to_serial(self):
         for bad in ([], "x", [{"satellite_node": "thorcam1"}], [None]):
             s = wl.normalize_settings({"serial": "9", "cameras": bad})
-            self.assertEqual(s["cameras"], [{"serial": "9", "satellite_node": "thorcam1"}], bad)
+            self.assertEqual(s["cameras"], [{"serial": "9", "satellite_node": "webcam1"}], bad)
 
     def test_load_settings_migrates_file_and_leaves_it_alone(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "w.json"
             p.write_text(json.dumps({"serial": "5"}))
             s, warn = wl.load_settings(p)
-            self.assertEqual(s["cameras"], [{"serial": "5", "satellite_node": "thorcam1"}])
+            self.assertEqual(s["cameras"], [{"serial": "5", "satellite_node": "webcam1"}])
             self.assertEqual(json.loads(p.read_text()), {"serial": "5"})
 
 
@@ -206,17 +206,46 @@ class SerialsTests(unittest.TestCase):
         self.assertEqual(wl.parse_serials(""), [])
 
     def test_good(self):
-        for t in ("4103305000", "4103305000, 4103513944", "123456,1234567890,111111111111,222222"):
+        for t in ("4103305000", "4103305000, 4103513944", "123456,1234567890,111111111111,222222",
+                  "ACA0382F, 5D87D76F", "aca0382f", "abcdef,ABCDEF1"):
             self.assertIsNone(wl.validate_serials(t), t)
 
     def test_bad(self):
-        for t, word in (("", "at least one"), (" , ", "at least one"), ("41033abc00", "digits"),
-                        ("4103305000, x", "digits"), ("12345", "6 to 12"), ("1234567890123", "6 to 12"),
+        for t, word in (("", "at least one"), (" , ", "at least one"), ("41033-bc00", "letters or digits"),
+                        ("4103305000, x", "letters or digits"), ("ACA 0382F!", "letters or digits"),
+                        ("ACA0382F, aca0382f", "duplicate"), ("12345", "6 to 12"), ("1234567890123", "6 to 12"),
                         ("4103305000, 4103305000", "duplicate"),
                         ("111111, 222222, 333333, 444444, 555555", "at most 4")):
             err = wl.validate_serials(t)
             self.assertIsNotNone(err, t)
             self.assertIn(word, err)
+
+    def test_case_is_kept_duplicates_ignore_case(self):
+        self.assertEqual(wl.parse_serials("ACA0382F, 5d87d76f"), ["ACA0382F", "5d87d76f"])
+        self.assertIn("duplicate", wl.validate_serials("5D87D76F, ACA0382F, 5d87d76f"))
+        self.assertIsNone(wl.validate_serials("ACA0382F, ACA0382G"))
+
+    def test_defaults_and_prefix(self):
+        self.assertEqual(wl.DEFAULTS["serial"], "ACA0382F")
+        self.assertEqual(wl.DEFAULTS["expected_fps"], 30)
+        self.assertEqual(wl.DEFAULTS["satellite_node_prefix"], "webcam")
+        self.assertEqual(wl.cameras_from_serials(["A1", "B2"]),
+                         [{"serial": "A1", "satellite_node": "webcam1"}, {"serial": "B2", "satellite_node": "webcam2"}])
+        self.assertEqual(wl.cameras_from_serials(["A1", "B2"], "thorcam")[1]["satellite_node"], "thorcam2")
+        self.assertEqual(wl.camera_list({})[0]["satellite_node"], "webcam1")
+        self.assertEqual(wl.camera_list({"satellite_node_prefix": "thorcam", "serial": "4103305000"}),
+                         [{"serial": "4103305000", "satellite_node": "thorcam1"}])
+        self.assertEqual(wl.camera_list({"satellite_node_prefix": "thorcam", "cameras": [{"serial": "1"}, {"serial": "2"}]})[1]
+                         ["satellite_node"], "thorcam2")
+        cur = wl.normalize_settings({"satellite_node_prefix": "thorcam", "serial": "4103305000"})
+        u = wl.settings_updates(cur, "cable", cur["satellite_address_cable"], "", cur["output_dir"],
+                                serials=["4103305000", "4103513944"])
+        self.assertEqual([c["satellite_node"] for c in u["cameras"]], ["thorcam1", "thorcam2"])
+
+    def test_receiver_accepts_letter_serials(self):
+        import receiver_service as rs
+        svc = rs.ReceiverService(None, cameras=["ACA0382F", "5d87d76f"])
+        self.assertEqual([c["tag"] for c in svc.cameras], ["satACA0382F", "sat5d87d76f"])
 
     def test_updates_only_when_changed(self):
         cur = wl.normalize_settings({"serial": "4103305000"})
@@ -224,8 +253,8 @@ class SerialsTests(unittest.TestCase):
         self.assertEqual(wl.settings_updates(*args, serials=["4103305000"]), {})
         self.assertEqual(wl.settings_updates(*args), {})
         u = wl.settings_updates(*args, serials=["4103305000", "4103513944"])
-        self.assertEqual(u["cameras"], [{"serial": "4103305000", "satellite_node": "thorcam1"},
-                                        {"serial": "4103513944", "satellite_node": "thorcam2"}])
+        self.assertEqual(u["cameras"], [{"serial": "4103305000", "satellite_node": "webcam1"},
+                                        {"serial": "4103513944", "satellite_node": "webcam2"}])
         self.assertEqual(u["serial"], "4103305000")
         u = wl.settings_updates(*args, serials=["4103513944"])
         self.assertEqual((u["serial"], len(u["cameras"])), ("4103513944", 1))
@@ -387,9 +416,9 @@ class ControllerApplyTests(unittest.TestCase):
         self.assertFalse(ctrl.restarting)
 
     def test_same_cameras_do_nothing(self):
-        sw, ctrl, svc = self.make()
+        sw, ctrl, svc = self.make(serial="4103305000")
         ctrl.connected = True
-        ctrl.apply_settings({"cameras": [{"serial": "4103305000", "satellite_node": "thorcam1"}]})
+        ctrl.apply_settings({"cameras": [{"serial": "4103305000", "satellite_node": "webcam1"}]})
         self.assertIsNone(ctrl.notice)
         self.assertFalse(ctrl.restarting)
 
