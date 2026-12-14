@@ -257,7 +257,7 @@ One window on the satellite replaces starting things there by hand:
     satellite/camera_pc_window.sh        (or the desktop launcher satellite/camera_pc_window.desktop)
 
 On opening it (a) starts the camera Thalamus off screen with `launch_satellite.sh` (using the python that runs the
-window, ~/venv-thalamus-new) unless something answers on port 50050, (b) switches the camera node `thorcam1` on
+window, ~/venv-thalamus-new) unless something answers on port 50050, (b) switches the camera nodes on (`webcam1`, `webcam2`; `thorcam1`, `thorcam2` with the Thorlabs config)
 (button Camera: on/off), (c) starts `clock_logger.py` with one `--server` per laptop address (labels `cable`, `router`,
 `--serve-port 50061`) unless something answers on 50061. It shows: Thalamus found/started, camera on/off, for every
 label the logger serves whether the laptop's clock answers and the round trip, and this computer's addresses (type the
@@ -294,3 +294,41 @@ and its sync CSV (one clock fit for all cameras), and the manifest lists the cam
 name is as before. The laptop window shows one picture and frames/s per camera.
 NOT yet tested with two cameras end to end. Bandwidth: both cameras are USB 2.0 (about 157 Mbit/s raw each); if
 they drop frames on the same USB controller, move one to the satellite's Thunderbolt/USB4 port (a separate controller).
+
+## Two Logitech C920 webcams (2026-12-11)
+
+The two Thorlabs cameras are replaced by two Logitech C920 USB webcams on the satellite. What changed:
+
+- **Satellite config.** `configs/satellite_webcam.json` has `webcam1`, `webcam1_h264`, `webcam2`, `webcam2_h264`. The
+  `_h264` nodes are the same MEDIA_CONVERTER nodes as in `satellite_thorcam.json`. The webcam nodes are thalamus-contrib
+  **WEBCAM** nodes (the core FFMPEG node does not work: the MJPEG stream decodes to an unsupported pixel format),
+  1280x720, 30 frames/s, MJPEG. Measured on the satellite: both webcams together gave 30.0 frames/s with 0 gaps.
+  1920x1080 drops frames; that is investigated in Task "Satellite video acquisition #6". Use 1280x720 @ 30 until then.
+- **Serial instead of /dev/videoN.** The WEBCAM node picks a camera by the number N of `/dev/videoN`, which can change
+  after a reboot or replug. The template therefore names each webcam by a template-only key `"Serial"` (`ACA0382F` for
+  webcam 1, `5D87D76F` for webcam 2). `satellite/webcam_setup.py` finds `/dev/v4l/by-id/usb-046d_HD_Pro_Webcam_C920_<SERIAL>-video-index0`
+  (a link to `../../videoN`; the `video-index1` link of the same webcam is not a capture device and is never used),
+  and writes a copy of the config with `"Camera": {"index": N, "name": ..., "description": "Video4Linux Device @ /dev/videoN"}`.
+  By hand: `python3 satellite/webcam_setup.py satellite/configs/satellite_webcam.json satellite/configs/satellite_webcam.local.json`
+  (prints the problems, exit code 1 when a webcam is missing).
+- **Controls before capture.** Webcam controls are lost when a webcam is unplugged, so before the camera Thalamus starts
+  the window runs `v4l2-ctl -d /dev/videoN -c exposure_dynamic_framerate=0 -c auto_exposure=3` on each webcam found
+  (without `exposure_dynamic_framerate=0` the webcam drops to 15 frames/s in dim light). A missing or failing
+  `v4l2-ctl` does not stop the start; the text appears in Details.
+- **Satellite camera computer window** (`camera_pc_window.py`). New settings in `configs/camera_pc.local.json`:
+  `satellite_config` (default `configs/satellite_webcam.json`, relative to `satellite/`; `configs/satellite_thorcam.json`
+  selects the old Thorlabs cameras, which behave as before) and `webcam_controls` (default
+  `{"exposure_dynamic_framerate": 0, "auto_exposure": 3}`). Only when the window itself starts the camera Thalamus and
+  the config has WEBCAM nodes, it resolves the config to `configs/satellite_webcam.local.json` (git-ignored) and starts
+  `launch_satellite.sh` with `THALAMUS_CONFIG` set to that file. A webcam that is not plugged in shows as a red
+  "Webcam" row ("webcam ACA0382F is not plugged in"); its node is not switched on and the other webcam still starts.
+  A Thalamus that is already running is used as it is (nothing is resolved or set).
+  Camera nodes are all nodes of type THORCAM, WEBCAM or FFMPEG in the chosen config.
+- **Laptop window** (`satellite_window.py`). New setting `satellite_node_prefix` (default `webcam`; `thorcam` for the
+  old cameras) names the satellite nodes `<prefix>1`, `<prefix>2` (received as `sat_cam<i>`). Defaults: `serial`
+  `ACA0382F`, `expected_fps` 30. "Camera serials (in order)" takes 1 to 4 serials of 6 to 12 letters or digits, no
+  duplicates (upper and lower case count as the same), case kept as typed (e.g. `ACA0382F, 5D87D76F`).
+  A `cameras` list already saved in `configs/window.local.json` keeps its `satellite_node` names (e.g. `thorcam1`):
+  delete the `cameras` key or edit the names when moving to the webcams.
+- Tests: `tests/test_webcam_setup.py` (fake /dev folder and fake `v4l2-ctl`), `tests/test_camera_pc_logic.py`,
+  `tests/test_window_logic.py`, `tests/test_window_settings.py`. NOT yet run on the real satellite with this window.

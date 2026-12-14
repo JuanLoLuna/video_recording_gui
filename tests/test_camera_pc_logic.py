@@ -320,8 +320,41 @@ class CameraNodesTest(unittest.TestCase):
         self.assertEqual(cl.camera_nodes({}, None), ["thorcam1"])
         self.assertEqual(cl.camera_nodes({"camera_node": "camX"}, {"nodes": []}), ["camX"])
 
+    def test_node_detection_counts_webcam_thorcam_ffmpeg(self):
+        cfg = {"nodes": [{"name": "w", "type": "WEBCAM"}, {"name": "w_h264", "type": "MEDIA_CONVERTER"},
+                         {"name": "t", "type": "THORCAM"}, {"name": "f", "type": "FFMPEG"}, {"name": "x", "type": "REMOTE"}]}
+        self.assertEqual(cl.camera_node_names(cfg), ["w", "t", "f"])
+        self.assertEqual(cl.thorcam_nodes(cfg), ["w", "t", "f"])        # old name still works
+        self.assertEqual(cl.camera_nodes({}, cfg), ["w", "t", "f"])
+
+    def test_webcam_config_nodes(self):
+        cfg = json.loads(cl.satellite_config_path({}).read_text())
+        self.assertEqual(cl.camera_node_names(cfg), ["webcam1", "webcam2"])
+        self.assertEqual(cl.camera_nodes({}, cfg), ["webcam1", "webcam2"])
+
+    def test_satellite_config_setting(self):
+        s = cl.DEFAULT_SETTINGS
+        self.assertEqual(s["satellite_config"], "configs/satellite_webcam.json")
+        self.assertEqual(s["webcam_controls"], {"exposure_dynamic_framerate": 0, "auto_exposure": 3})
+        self.assertEqual(cl.satellite_config_path({}), cl._HERE / "configs" / "satellite_webcam.json")
+        old = cl.satellite_config_path({"satellite_config": "configs/satellite_thorcam.json"})
+        self.assertEqual(old, cl._HERE / "configs" / "satellite_thorcam.json")
+        self.assertEqual(cl.camera_node_names(json.loads(old.read_text())), ["thorcam1", "thorcam2"])
+        self.assertEqual(cl.satellite_config_path({"satellite_config": "/x/y.json"}), Path("/x/y.json"))
+
+    def test_thalamus_env_config(self):
+        env = cl.thalamus_env(cl.DEFAULT_SETTINGS, "py", base={}, config=Path("/a/b.json"))
+        self.assertEqual(env["THALAMUS_CONFIG"], "/a/b.json")
+        self.assertNotIn("THALAMUS_CONFIG", cl.thalamus_env(cl.DEFAULT_SETTINGS, "py", base={}))
+
+    def test_webcam_problem_rows(self):
+        rows = [("Camera Thalamus", "green", "x")]
+        r = cl.status_rows({"state": "started"}, {"state": "started"}, ["webcam2"], {"webcam2": True}, True, [],
+                           cl.DEFAULT_SETTINGS, [], webcam_problems=["webcam ACA0382F is not plugged in"])
+        self.assertIn(("Webcam", "red", "webcam ACA0382F is not plugged in"), r)
+
     def test_repo_config_has_both_cameras(self):
-        cfg = json.loads(cl.SATELLITE_CONFIG.read_text())
+        cfg = json.loads((cl._HERE / "configs" / "satellite_thorcam.json").read_text())
         self.assertEqual(cl.thorcam_nodes(cfg), ["thorcam1", "thorcam2"])
         serials = {n["name"]: n.get("Camera") for n in cfg["nodes"] if n.get("type") == "THORCAM"}
         self.assertEqual(serials, {"thorcam1": "UI124xSE-M:4103305000", "thorcam2": "UI124xSE-M:4103513944"})
@@ -329,7 +362,7 @@ class CameraNodesTest(unittest.TestCase):
         self.assertEqual(h264, {"thorcam1_h264": "thorcam1", "thorcam2_h264": "thorcam2"})
 
     def test_repo_config_opens_no_thalamus_viewer_windows(self):
-        cfg = json.loads(cl.SATELLITE_CONFIG.read_text())
+        cfg = json.loads((cl._HERE / "configs" / "satellite_thorcam.json").read_text())
         views = {n["name"]: n.get("View") for n in cfg["nodes"] if n.get("type") == "THORCAM"}
         self.assertEqual(views, {"thorcam1": False, "thorcam2": False})
 

@@ -7,8 +7,12 @@ Run on the SATELLITE camera computer (Ubuntu), e.g. from the desktop launcher or
 
 On opening, workers (a) start the camera Thalamus (bash satellite/launch_satellite.sh) unless something
 already answers on localhost:thalamus_port, (b) connect to it with the TLS certificates and switch every camera
-node on (setting camera_nodes; [] = every THORCAM node in configs/satellite_thorcam.json, today thorcam1 and
-thorcam2; one "Cameras: on/off" button for all), retrying until the nodes exist, (c) start satellite/clock_logger.py unless
+node on (setting camera_nodes; [] = every THORCAM, WEBCAM or FFMPEG node in the config named by the setting
+satellite_config, default configs/satellite_webcam.json = webcam1 and webcam2, the two Logitech C920 USB webcams;
+configs/satellite_thorcam.json = the old Thorlabs cameras; one "Cameras: on/off" button for all), retrying until the nodes exist (when this window starts the Thalamus and the config has WEBCAM nodes, it first
+resolves the serials in the config to /dev/videoN, writes configs/satellite_webcam.local.json, sets the v4l2 controls
+of setting webcam_controls on each webcam found (satellite/webcam_setup.py) and starts Thalamus with that file; a
+webcam that is not plugged in shows red with its serial and the other one still starts), (c) start satellite/clock_logger.py unless
 something already answers on localhost:clock_log_port.  Status is polled every ~3 s: Thalamus, camera node,
 and for each laptop address whether the laptop answers (newest ping row of the local clock log), plus this
 computer's IPv4 addresses.  On close only the children this window started are stopped.
@@ -41,6 +45,7 @@ for _p in (str(_HERE.parent), str(_HERE)):
 import camera_pc_logic as cl  # noqa: E402
 import preview as pv  # noqa: E402
 import status_panel_logic as sp  # noqa: E402
+import webcam_setup as ws  # noqa: E402
 import window_processes as wp  # noqa: E402
 
 TICK_MS = 500
@@ -72,9 +77,12 @@ class Controller:
         self.camera_on = None                  # all cameras on (True), any off (False), not known yet (None)
         self.camera_states: dict = {}          # node -> True/False/None
         try:
-            sat_cfg = json.loads(cl.SATELLITE_CONFIG.read_text(encoding="utf-8"))
+            sat_cfg = json.loads(cl.satellite_config_path(settings).read_text(encoding="utf-8"))
         except Exception:
             sat_cfg = None
+        self.sat_cfg = sat_cfg
+        self.webcam_problems: list = []        # red "Webcam" rows: a webcam that is not plugged in
+        self.webcam_errors: list = []          # v4l2-ctl failures (Details)
         self.camera_nodes = cl.camera_nodes(settings, sat_cfg)
         self.connected = False
         self.control_error = None
@@ -106,12 +114,33 @@ class Controller:
         port, cport = int(s["thalamus_port"]), int(s["clock_log_port"])
         thal = wp.ManagedProcess(
             "camera Thalamus", cl.thalamus_command(_HERE / "launch_satellite.sh"), _HERE.parent,
-            cl.LOGS_DIR / "camera_thalamus.log", env=cl.thalamus_env(s, py))
+            cl.LOGS_DIR / "camera_thalamus.log", env=cl.thalamus_env(s, py),
+            before_start=self._prepare_webcams if ws.has_webcam_nodes(self.sat_cfg) else None)
         self.thal_svc = wp.Service("camera Thalamus", lambda: wp.port_open("127.0.0.1", port), thal)
         proc = self._logger_proc()
         self.svc_lock = threading.Lock()
         self.logger_svc = wp.Service("clock logger", lambda: wp.port_open("127.0.0.1", cport), proc,
                                      enabled=proc is not None)
+
+    def _prepare_webcams(self):
+        """Just before this window starts the camera Thalamus (never when it finds one running): resolve the
+        webcam serials to /dev/videoN into configs/satellite_webcam.local.json, set the v4l2 controls, and make
+        launch_satellite.sh use that file.  A webcam that is missing is reported (red row) and its node is not
+        switched on; the other one still starts."""
+        out = _HERE / "configs" / "satellite_webcam.local.json"
+        try:
+            problems, errors = ws.prepare(cl.satellite_config_path(self.settings), out,
+                                          self.settings.get("webcam_controls"))
+            resolved = json.loads(out.read_text(encoding="utf-8"))
+        except Exception as exc:
+            problems, errors, resolved = ["webcam configuration failed: " + _short(exc)], [], None
+        self.webcam_problems, self.webcam_errors = problems, errors
+        if resolved is None:
+            return
+        missing = {n["name"] for n in resolved.get("nodes", []) if n.get("type") == "WEBCAM" and "Camera" not in n}
+        if missing and not self.settings.get("camera_nodes"):
+            self.camera_nodes = [n for n in self.camera_nodes if n not in missing]
+        self.thal_svc.proc.env = cl.thalamus_env(self.settings, sys.executable, config=out)
 
     def _logger_proc(self):
         if not cl.laptop_servers(self.settings):    # clock_logger.py needs at least one --server
@@ -381,10 +410,11 @@ class Controller:
                and s["frame_age_s"] <= cl.NO_FRAMES_WARN_S}
         rows = cl.status_rows(t, lg, self.camera_nodes, self.camera_states, self.connected, self.laptops,
                               self.settings, self.addresses, fps=fps, gaps=gaps, note=self.note,
-                              settings_warning=self.settings_warning)
+                              settings_warning=self.settings_warning, webcam_problems=self.webcam_problems)
         level, text = cl.overall_status(rows, len(self.camera_nodes))
         details = sp.detail_lines(
-            cl.detail_items(t, lg, self.control_error, self.clock_error, self.settings_warning), rows)
+            cl.detail_items(t, lg, self.control_error, self.clock_error, self.settings_warning,
+                            self.webcam_errors), rows)
         return {"level": level, "text": text, "rows": rows, "details": details,
                 "button": ("Cameras: on" if self.camera_on else "Cameras: off") if len(self.camera_nodes) > 1
                           else ("Camera: on" if self.camera_on else "Camera: off"),
