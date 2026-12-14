@@ -196,9 +196,9 @@ inbound TCP 50050 from the satellite's network. Works with or without the `CLK1`
 mapping ("pings"), without it the analog stream plus half the ping round trip does ("analog+half-rtt", about 0.1 to 0.8 ms
 off against a cable reference).
 
-At stop, `<stem>_satellite_sync.csv` has one row per frame: `frame_index`, `satellite_steady_ns` (remote_time),
+At stop, `<stem>_satellite_sync.csv` has one row per mp4 frame: `frame_index`, `satellite_steady_ns` (remote_time),
 `laptop_steady_ns` (mapped), `laptop_wall_ns` (mapped plus the median Wall minus steady of the server; blank without clock
-service), `arrival_laptop_steady_ns` (`time`, when the frame reached the laptop). The manifest `sync` block holds `synced`,
+service), `arrival_laptop_steady_ns` (`time`, when the frame reached the laptop) and `mp4_frame` (0-based frame number in the mp4). The mp4 starts at the first decodable keyframe, so the rows for earlier records (not in the mp4) are left out of the CSV and counted in the manifest's per-camera `sync_csv_rows_dropped`; row i of the CSV is mp4 frame `mp4_frame`, not `frame_index` (empty if the mp4 conversion failed). The manifest `sync` block holds `synced`,
 `method`, `drift_ppm` (satellite clock against laptop clock), `offset_at_start_ns` (laptop steady minus satellite steady at the
 first frame), `uncertainty_ms`, `samples`, `span_s`, `clock_instance_ids`, `transfer_delay_min_ms` and `warnings`.
 `transfer_delay_min_ms` = smallest (arrival time minus mapped time) over the frames: it should be small and not negative

@@ -260,6 +260,69 @@ class StopTests(unittest.TestCase):
 
 
 
+def _write_sync(path, n):
+    import csv
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(rs.SYNC_COLS[:5])
+        for i in range(n):
+            w.writerow([i, 1000 + i, 2000 + i, 3000 + i, 4000 + i])
+
+
+def _read_sync(path):
+    import csv
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+class AlignSyncCsvTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "x_satellite_sync.csv"
+
+    def mux(self, written, skipped):
+        return {"ok": True, "conversion": {"frames_written": written, "frames_skipped_leading": skipped}}
+
+    def test_skipped_rows_dropped_and_mp4_frame_filled(self):
+        _write_sync(self.path, 10)
+        out = rs.align_sync_csv(self.path, self.mux(7, 3))
+        self.assertEqual(out, {"rows_dropped": 3, "mp4_frame_filled": True, "warning": None})
+        rows = _read_sync(self.path)
+        self.assertEqual(len(rows), 7)
+        self.assertEqual([r["mp4_frame"] for r in rows], [str(i) for i in range(7)])
+        self.assertEqual(rows[0]["frame_index"], "3")
+        self.assertEqual(rows[0]["arrival_laptop_steady_ns"], "4003")
+        self.assertFalse(self.path.with_name(self.path.name + ".tmp").exists())
+
+    def test_nothing_skipped(self):
+        _write_sync(self.path, 5)
+        out = rs.align_sync_csv(self.path, self.mux(5, 0))
+        self.assertEqual((out["rows_dropped"], out["mp4_frame_filled"]), (0, True))
+        rows = _read_sync(self.path)
+        self.assertEqual([r["frame_index"] for r in rows], ["0", "1", "2", "3", "4"])
+        self.assertEqual([r["mp4_frame"] for r in rows], ["0", "1", "2", "3", "4"])
+
+    def test_count_mismatch_leaves_rows_and_warns(self):
+        _write_sync(self.path, 10)
+        out = rs.align_sync_csv(self.path, self.mux(8, 3))
+        self.assertEqual((out["rows_dropped"], out["mp4_frame_filled"]), (0, False))
+        self.assertIn("10 rows", out["warning"])
+        self.assertIn("8 frames", out["warning"])
+        rows = _read_sync(self.path)
+        self.assertEqual(len(rows), 10)
+        self.assertEqual({r["mp4_frame"] for r in rows}, {""})
+
+    def test_mux_failed(self):
+        _write_sync(self.path, 6)
+        for info in ({"ok": False, "error": "boom"}, None):
+            out = rs.align_sync_csv(self.path, info)
+            self.assertEqual((out["rows_dropped"], out["mp4_frame_filled"], out["warning"]), (0, False, None))
+            rows = _read_sync(self.path)
+            self.assertEqual(len(rows), 6)
+            self.assertEqual({r["mp4_frame"] for r in rows}, {""})
+
+
 class SyncStopTests(unittest.TestCase):
     """stop with a clock log: the fetch is replaced by a function returning synthetic rows."""
     N = 30
@@ -304,11 +367,19 @@ class SyncStopTests(unittest.TestCase):
         def fetch(url, label, timeout):
             calls.append((url, label))
             return "laptop", self.analog, self.ping
-        res, m = self.run_stop(clock_log_url="http://x:50061/", fetch_clock=fetch)
+        def runner(cmd, **kw):  # the mp4 skipped the first 2 records and holds the other N - 2
+            Path(cmd[3]).write_bytes(b"mp4data")
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"frames_written": self.N - 2, "frames_skipped_leading": 2}), "")
+        res, m = self.run_stop(clock_log_url="http://x:50061/", fetch_clock=fetch, runner=runner)
         self.assertEqual(calls, [("http://x:50061/", None)])
         rows = self.read_sync()
-        self.assertEqual(len(rows), self.N)
+        self.assertEqual(len(rows), self.N - 2)
         self.assertEqual(list(rows[0]), rs.SYNC_COLS)
+        self.assertEqual(rows[0]["frame_index"], "2")
+        self.assertEqual(rows[0]["mp4_frame"], "0")
+        self.assertEqual(rows[-1]["mp4_frame"], str(self.N - 3))
+        self.assertEqual(m["cameras"][0]["sync_csv_rows_dropped"], 2)
         sy = m["sync"]
         self.assertTrue(sy["synced"], sy)
         self.assertEqual(sy["method"], "analog+half-rtt")
@@ -323,7 +394,7 @@ class SyncStopTests(unittest.TestCase):
         self.assertAlmostEqual(sy["transfer_delay_min_ms"], 3.0, delta=1.0)
         self.assertEqual(sy["warnings"], [])
         r = rows[0]
-        c0 = self.base + 100_000_000_000
+        c0 = self.base + 100_000_000_000 + 2 * 66_666_667  # the first 2 records are not in the mp4
         self.assertEqual(int(r["satellite_steady_ns"]), c0)
         self.assertAlmostEqual(int(r["laptop_steady_ns"]) - c0, self.off(c0), delta=1e6)
         self.assertEqual(int(r["laptop_wall_ns"]) - int(r["laptop_steady_ns"]), int(1.8e18))

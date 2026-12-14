@@ -19,7 +19,7 @@ stream to mp4 (satellite/h264_to_mp4.py, needs `pip install av`), and only then 
   recording_YYYYMMDD_HHMMSS_sat<serial>.thalamus         (raw Thalamus recording, STORAGE2 file)
   recording_YYYYMMDD_HHMMSS_sat<serial>.thalamus.json    (its config sidecar, if STORAGE2 wrote one)
   recording_YYYYMMDD_HHMMSS_sat<serial>_stream_check.txt / .json
-  recording_YYYYMMDD_HHMMSS_sat<serial>_satellite_sync.csv        (one row per frame, clock mapping)
+  recording_YYYYMMDD_HHMMSS_sat<serial>_satellite_sync.csv        (one row per mp4 frame, clock mapping)
   recording_YYYYMMDD_HHMMSS_sat<serial>_satellite_manifest.json   (written last)
 
 With several cameras the stem is recording_YYYYMMDD_HHMMSS_satellite (raw .thalamus, .thalamus.json and
@@ -28,10 +28,15 @@ _satellite_manifest.json), and each camera adds <stem>_sat<serial>-0000.mp4, <st
 "cameras" array (serial, node, frames, fps, verdict, mp4, sync_csv ...) and "ok" (every camera converted and
 checked ok); top-level frames/fps/stream_check/mp4 stay camera 1's.
 
+The sync CSV has one row per mp4 frame: its last column `mp4_frame` is the 0-based mp4 frame number.  The
+mp4 starts at the first decodable keyframe, so rows for the records before it (not in the mp4) are left
+out; their count is `sync_csv_rows_dropped` in each camera's manifest entry.  If the mp4 conversion failed
+(or the counts do not match, with a warning) all rows are kept and `mp4_frame` is empty.
+
 Clock sync (plan step 3): with --clock-log-url, `stop` fetches the clock log that
 satellite/clock_logger.py serves on the satellite (<label>_analog.csv, <label>_ping.csv), fits the
 satellite-steady -> laptop-steady mapping (clock_logger.fit_mapping) and writes the sync CSV
-(frame_index, satellite_steady_ns, laptop_steady_ns, laptop_wall_ns, arrival_laptop_steady_ns) plus a
+(frame_index, satellite_steady_ns, laptop_steady_ns, laptop_wall_ns, arrival_laptop_steady_ns, mp4_frame) plus a
 `sync` block in the manifest. Without the option, or if the fetch or fit fails, stop still succeeds
 and the sync block says "not synced" with the reason; the CSV then holds the fallback estimate
 "arrival-min (no clock service)" (min-filtered time - remote_time line, no wall time).
@@ -95,11 +100,48 @@ CLOCK_MIN_SPAN_NS = 60 * 10**9  # need at least this much clock-log time, else u
 CLOCK_TIMEOUT_S = 15.0
 FALLBACK_METHOD = "arrival-min (no clock service)"
 SYNC_COLS = ["frame_index", "satellite_steady_ns", "laptop_steady_ns", "laptop_wall_ns",
-             "arrival_laptop_steady_ns"]
+             "arrival_laptop_steady_ns", "mp4_frame"]
 STATE_FILE = "receiver_session.json"
 LAST_RESULT_FILE = "receiver_service_last.json"
 SCHEMA_VERSION = 1
 MULTI_TAG = "satellite"   # camera tag (stem and staging folder) of a recording with several cameras
+
+
+def align_sync_csv(path, mux_info: Optional[dict]) -> dict:
+    """Make a staged sync CSV line up with its mp4. The mp4 skips the records before the first decodable
+    keyframe (conversion info `frames_skipped_leading` = k), so the first k data rows are dropped and
+    `mp4_frame` (0-based mp4 frame number) is filled 0..n-1 (n = `frames_written`). If the mp4 conversion
+    failed, or the remaining row count is not n, nothing is dropped and `mp4_frame` stays empty (the
+    latter also returns a warning). Written atomically. Returns
+    {"rows_dropped": int, "mp4_frame_filled": bool, "warning": str | None}."""
+    path = Path(path)
+    out = {"rows_dropped": 0, "mp4_frame_filled": False, "warning": None}
+    with open(path, newline="") as f:
+        rows = list(csv.reader(f))
+    header, data = rows[0], rows[1:]
+    if "mp4_frame" not in header:
+        header = header + ["mp4_frame"]
+        data = [r + [""] for r in data]
+    conv = (mux_info or {}).get("conversion") if (mux_info or {}).get("ok") else None
+    if conv and conv.get("frames_written") is not None:
+        k = int(conv.get("frames_skipped_leading") or 0)
+        n = int(conv["frames_written"])
+        if len(data) - k == n:
+            data = data[k:]
+            for j, r in enumerate(data):
+                r[-1] = str(j)
+            out["rows_dropped"], out["mp4_frame_filled"] = k, True
+        else:
+            out["warning"] = ("sync CSV %s has %d rows but the mp4 has %d frames and skipped %d leading "
+                              "records; rows left as they are and mp4_frame left empty"
+                              % (path.name, len(data), n, k))
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(data)
+    os.replace(tmp, path)
+    return out
 
 
 def camera_node_name(i: int) -> str:
@@ -612,6 +654,18 @@ class ReceiverService:
         for cam in cams:
             mp4_tmp = staging / (cam["stem"] + "-0000.mp4.part")
             muxes.append((mp4_tmp, self._mux(raw, mp4_tmp, mux_timeout_s, cam["stream_node"])))
+        # (b2) line each sync CSV up with its mp4 (drop rows before the first keyframe, fill mp4_frame)
+        aligns = []
+        for i, cam in enumerate(cams):
+            al = {"rows_dropped": 0, "mp4_frame_filled": False, "warning": None}
+            if csv_tmps[i]:
+                try:
+                    al = align_sync_csv(csv_tmps[i], muxes[i][1])
+                except (OSError, ValueError, csv.Error) as exc:
+                    al["warning"] = "sync CSV could not be aligned with the mp4: %s" % exc
+                if al["warning"]:
+                    result["warnings"].append(al["warning"])
+            aligns.append(al)
         # (c)/(d) move into output_dir; final names only appear when complete
         files: dict = {}
         sidecar = find_sidecar(raw, stem)
@@ -652,6 +706,7 @@ class ReceiverService:
                         "conversion": mux.get("conversion"),
                         "path": cfiles.get("mp4", {}).get("path")},
                 "sync_csv": cfiles.get("sync_csv", {}).get("path"),
+                "sync_csv_rows_dropped": aligns[i]["rows_dropped"],
                 "transfer_delay_min_ms": cam_delays[i],
                 "files": cfiles})
         raw_dst = output_dir / (stem + ".thalamus")
@@ -750,11 +805,11 @@ class ReceiverService:
                 w.writerow(SYNC_COLS)
                 for i, (t, rem) in enumerate(cframes):
                     if not rem:
-                        w.writerow([i, "", "", "", t])
+                        w.writerow([i, "", "", "", t, ""])
                         continue
                     m = next(it)
                     cdelays.append(t - m)
-                    w.writerow([i, rem, m, "" if wall_off is None else m + int(round(wall_off)), t])
+                    w.writerow([i, rem, m, "" if wall_off is None else m + int(round(wall_off)), t, ""])
             csv_tmps.append(str(csv_path))
             delays += cdelays
             per_cam.append(min(cdelays) / 1e6 if cdelays else None)
