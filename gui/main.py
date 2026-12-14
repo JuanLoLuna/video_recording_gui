@@ -1252,11 +1252,12 @@ class MainWindow(QWidget):
         else:
             self.planned_hours_spin.valueChanged.connect(self._on_planned_hours_changed)
 
-        # Cameras (serials, in order)
+        # FLIR cameras on this laptop (serials, in order). The satellite webcams are set in the
+        # satellite window (satellite/satellite_window.py), not here.
         cams_row = QHBoxLayout()
-        cams_row.addWidget(QLabel("Cameras (serials, in order)"))
+        cams_row.addWidget(QLabel("FLIR cameras (serials, in order)"))
         self.camera_serials_edit = QLineEdit(saved.camera_serials)
-        self.camera_serials_edit.setPlaceholderText("all connected, lowest serial first")
+        self.camera_serials_edit.setPlaceholderText("all connected FLIR cameras, lowest serial first")
         cams_row.addWidget(self.camera_serials_edit, stretch=1)
         self.settings_dialog.add_layout("recording", cams_row)
         self.camera_serials_error = QLabel("")
@@ -1265,8 +1266,10 @@ class MainWindow(QWidget):
         self.camera_serials_error.setVisible(False)
         self.settings_dialog.add_row("recording", self.camera_serials_error)
         self.camera_serials_hint = self._make_settings_hint(
-            "Serial numbers of the cameras to record, in this order (e.g. 26134271, 23227865); "
-            "empty = all connected cameras. Takes effect at the next Detect."
+            "Serial numbers of this laptop's FLIR cameras to record, in this order (e.g. 26134271, 23227865); "
+            "empty = all connected FLIR cameras. Takes effect at the next Detect. "
+            "The satellite webcams are not set here: use Settings… in the satellite window "
+            "(python satellite\\satellite_window.py)."
         )
         self.settings_dialog.add_row("recording", self.camera_serials_hint)
         if ENV_BY_FIELD["camera_serials"] in env_set:
@@ -1295,7 +1298,8 @@ class MainWindow(QWidget):
     def _validate_camera_serials_text(self, text: str) -> bool:
         ok = validate_serials(text)
         self.camera_serials_error.setText(
-            "" if ok else "Serial numbers: digits only, separated by commas or spaces. Not saved."
+            "" if ok else "FLIR serial numbers: digits only, separated by commas or spaces. Not saved. "
+            "(Satellite webcam serials go in the satellite window.)"
         )
         self.camera_serials_error.setVisible(not ok)
         return ok
