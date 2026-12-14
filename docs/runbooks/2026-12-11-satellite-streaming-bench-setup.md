@@ -11,6 +11,24 @@ sound, FLIR cameras)? Result: a report with each configuration's limits and a re
 
 The setup has three parts. Part A must work before Parts B and C make sense.
 
+**Decisions, 2026-12-14 (Juan):**
+- Question 2, the runs: a quick setup test today on the **cable only** (5-10 min, full laptop rig); the long test
+  tomorrow. Which Wi-Fi bands and distances depends on how the real place is set up (not settled yet).
+- Question 3, laptop to router: the laptop stays on **Wi-Fi**, because the sensors (Sleeve phone) need it. So the runs
+  measure the real case: satellite video and sensor data sharing the router.
+- Question 4, load logging: yes, with `scripts\laptop_load_logger.ps1` (built-in Windows tools only, nothing to
+  install). Before a run, in PowerShell from the repo folder:
+
+      powershell -ExecutionPolicy Bypass -File scripts\laptop_load_logger.ps1 -Label cable_quick
+
+  Press Ctrl+C in that window after the run. Files in `C:\thalamus_recordings\load_logs\`:
+  `load_<date_time>_<Label>_counters.csv` (CPU total, per core and per process, memory, network, disk; every second),
+  `_wifi.csv` (Wi-Fi name, access point, channel, link speed, signal; every 5 s) and `_processes.txt` (which process
+  is which python / Thalamus). Upload them with the run's other files.
+- Webcam limit accepted (to-do item 1): about 29.3-29.8 frames/s while people move, gaps up to ~170 ms, from the
+  webcams themselves; the stream check separates them from network loss (gaps in the satellite clock = webcam, gaps
+  only on the laptop side = network).
+
 ---
 
 ## Part A. New cameras on the satellite (to-do item 1, about 1 hour, Claude does most of it over the tunnel)
