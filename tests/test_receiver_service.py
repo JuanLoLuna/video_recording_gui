@@ -89,7 +89,9 @@ class StartTests(unittest.TestCase):
         self.assertTrue(staging.is_dir())
         self.assertEqual(c.calls[0], ("storage", "Output File", (staging / stem).as_posix()))
         self.assertEqual(c.calls[1], ("storage", "Running", True))
-        self.assertTrue((self.out / "receiver_service_last.json").is_file())
+        self.assertTrue((self.out / (stem + "_receiver_result.json")).is_file())      # named like the recording
+        self.assertEqual(res["result_file"], str(self.out / (stem + "_receiver_result.json")))
+        self.assertFalse((self.out / "receiver_service_last.json").exists())
         self.assertTrue((staging / rs.STATE_FILE).is_file())
 
     def test_disk_guard_refuses_critical(self):
@@ -99,7 +101,7 @@ class StartTests(unittest.TestCase):
         self.assertIn("disk check refused", res["error"])
         self.assertEqual(c.calls, [])
         self.assertFalse((self.out / ".incomplete" / "sat4103305000" / rs.STATE_FILE).exists())
-        self.assertEqual(json.loads((self.out / "receiver_service_last.json").read_text())["ok"], False)
+        self.assertEqual(json.loads((self.out / "recording_20261124_103012_sat4103305000_receiver_result.json").read_text())["ok"], False)
 
     def test_disk_warning_still_starts(self):
         # 7.2e9 B/h, 50 GB free -> ~7 h: warning, not danger
@@ -175,6 +177,9 @@ class StopTests(unittest.TestCase):
         res = svc.stop(self.out, stable_s=1.0, poll_s=0.1, timeout_s=60)
         self.assertTrue(res["ok"], res)
         self.assertIn(("storage", "Running", False), self.c.calls)
+        result_files = sorted(p.name for p in self.out.glob("*receiver*.json"))
+        self.assertEqual(result_files, [self.stem + "_receiver_result.json"])    # stop replaced what start wrote
+        self.assertEqual(json.loads((self.out / result_files[0]).read_text())["command"], "stop")
         m = json.loads((self.out / (self.stem + "_satellite_manifest.json")).read_text())
         self.assertEqual(m["frames"], 60)  # 30 + 3 * 10: waited for the growth to end
         self.assertEqual(m["stem"], self.stem)
@@ -256,7 +261,7 @@ class StopTests(unittest.TestCase):
     def test_cli_main_with_fake(self):
         rc = rs.main(["--serial", "4103305000", "--verify-start-s", "0", "start", "--output-dir", str(self.out)], control=self.c)
         self.assertEqual(rc, 0)
-        self.assertTrue((self.out / "receiver_service_last.json").is_file())
+        self.assertEqual(len(list(self.out.glob("recording_*_sat4103305000_receiver_result.json"))), 1)
 
 
 
@@ -560,7 +565,8 @@ class TwoCameraTests(unittest.TestCase):
         want.update({"sync_csv_sat%s" % s: "%s_sat%s_satellite_sync.csv" % (self.stem, s) for s in self.SERIALS})
         want.update({"raw": self.stem + ".thalamus", "raw_json": self.stem + ".thalamus.json"})
         self.assertEqual({k: Path(v["path"]).name for k, v in m["files"].items()}, want)
-        on_disk = sorted(p.name for p in self.out.iterdir() if not p.name.startswith(("receiver_service", ".incomplete")))
+        on_disk = sorted(p.name for p in self.out.iterdir() if not p.name.startswith(".incomplete")
+                         and not p.name.endswith("_receiver_result.json"))
         self.assertEqual(on_disk, sorted(list(want.values()) + [self.stem + "_satellite_manifest.json"]))
         self.assertEqual(self.nodes_seen, ["sat_cam1", "sat_cam2"])
         self.assertEqual([(c["serial"], c["node"], c["frames"], c["verdict"]) for c in m["cameras"]],

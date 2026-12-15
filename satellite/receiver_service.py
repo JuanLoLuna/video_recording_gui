@@ -41,8 +41,9 @@ satellite-steady -> laptop-steady mapping (clock_logger.fit_mapping) and writes 
 and the sync block says "not synced" with the reason; the CSV then holds the fallback estimate
 "arrival-min (no clock service)" (min-filtered time - remote_time line, no wall time).
 
-Every command also writes its result to <D>/receiver_service_last.json. Exit code is 0 on
-success, 1 on a refused or failed command.
+Every command also writes its result to a file in <D>: `start` and `stop` to <stem>_receiver_result.json (one per
+recording, named like its other files; stop replaces what start wrote), `status` and a `stop` that found no recording
+to receiver_service_last.json. Exit code is 0 on success, 1 on a refused or failed command.
 
 ThalamusControl is built exactly as thalamus/registry.py does it (grpc_tls.configure, then
 ThalamusThread(address) and its `config` ObservableDict). It is the only part that needs
@@ -102,7 +103,8 @@ FALLBACK_METHOD = "arrival-min (no clock service)"
 SYNC_COLS = ["frame_index", "satellite_steady_ns", "laptop_steady_ns", "laptop_wall_ns",
              "arrival_laptop_steady_ns", "mp4_frame"]
 STATE_FILE = "receiver_session.json"
-LAST_RESULT_FILE = "receiver_service_last.json"
+RESULT_SUFFIX = "_receiver_result.json"          # start / stop: <stem>_receiver_result.json
+LAST_RESULT_FILE = "receiver_service_last.json"   # status, or a stop without a recording
 SCHEMA_VERSION = 1
 MULTI_TAG = "satellite"   # camera tag (stem and staging folder) of a recording with several cameras
 
@@ -455,12 +457,13 @@ class ReceiverService:
     def state_path(staging: Path) -> Path:
         return staging / STATE_FILE
 
-    def _write_last(self, output_dir: Optional[Path], result: dict) -> None:
+    def _write_result(self, output_dir: Optional[Path], result: dict, stem: Optional[str] = None) -> None:
         target = Path(output_dir) if output_dir else Path.cwd()
+        name = stem + RESULT_SUFFIX if stem else LAST_RESULT_FILE
         try:
             ensure_directory(target)
-            write_json_atomic(target / LAST_RESULT_FILE, result)
-            result["result_file"] = str(target / LAST_RESULT_FILE)
+            write_json_atomic(target / name, result)
+            result["result_file"] = str(target / name)
         except OSError as exc:  # never let reporting hide the real outcome
             result["result_file_error"] = str(exc)
 
@@ -476,7 +479,7 @@ class ReceiverService:
             result["ok"] = True
         except ServiceError as exc:
             result["error"] = str(exc)
-        self._write_last(output_dir, result)
+        self._write_result(output_dir, result, self.session_paths(output_dir, started_at).stem)
         return result
 
     def _start(self, output_dir: Path, started_at: datetime, force: bool, result: dict) -> None:
@@ -594,7 +597,7 @@ class ReceiverService:
             result["ok"] = True
         except ServiceError as exc:
             result["error"] = str(exc)
-        self._write_last(Path(result["output_dir"]) if result.get("output_dir") else out, result)
+        self._write_result(Path(result["output_dir"]) if result.get("output_dir") else out, result, result.get("stem"))
         return result
 
     def wait_until_stable(self, path: Path, stable_s: float, poll_s: float, timeout_s: float) -> int:
@@ -934,7 +937,7 @@ class ReceiverService:
         if target is not None and target.exists():
             with contextlib.suppress(OSError):
                 result["free_bytes"] = int(self.disk_usage(str(target)).free)
-        self._write_last(target, result)
+        self._write_result(target, result)
         return result
 
 

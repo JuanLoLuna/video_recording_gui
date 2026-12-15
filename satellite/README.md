@@ -168,7 +168,8 @@ Options: `--address localhost:50070`, `--certs satellite\certs`, `--expected-fps
 false, waits for the file to stop growing, runs the stream check, converts the H264 to mp4 without re-encoding (`satellite/h264_to_mp4.py`, in a child process; needs `pip install av` in the Thalamus env), and
 only then moves finished files into `D`: `<stem>-0000.mp4`, `<stem>.thalamus`, `<stem>.thalamus.json`,
 `<stem>_stream_check.txt/.json`, and last `<stem>_satellite_manifest.json`. If the mp4 step fails the raw
-recording is kept and the error is in the manifest. Each command writes `D\receiver_service_last.json`.
+recording is kept and the error is in the manifest. `start` and `stop` write their result to
+`D\<stem>_receiver_result.json` (one per recording; `status`, or a `stop` without a recording: `D\receiver_service_last.json`).
 Tests (fake Thalamus): `python -m unittest tests.test_receiver_service`.
 
 UNVERIFIED (never run against a real Thalamus): the `ThalamusControl` connection (ThalamusThread over TLS, setting
