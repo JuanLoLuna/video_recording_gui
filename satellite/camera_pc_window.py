@@ -11,14 +11,19 @@ node on (setting camera_nodes; [] = every THORCAM, WEBCAM or FFMPEG node in the 
 satellite_config, default configs/satellite_webcam.json = webcam1 and webcam2, the two Logitech C920 USB webcams;
 configs/satellite_thorcam.json = the old Thorlabs cameras; one "Cameras: on/off" button for all), retrying until the nodes exist (when this window starts the Thalamus and the config has WEBCAM nodes, it first
 resolves the serials in the config to /dev/videoN, writes configs/satellite_webcam.local.json, sets the v4l2 controls
-of setting webcam_controls on each webcam found (satellite/webcam_setup.py) and starts Thalamus with that file; a
+of setting webcam_controls plus the exposure (setting webcam_exposure: fixed 31.2 ms / gain 128 by default, or automatic;
+cl.webcam_controls() builds the list) on each webcam found (satellite/webcam_setup.py) and starts Thalamus with that file; a
 webcam that is not plugged in shows red with its serial and the other one still starts), (c) start satellite/clock_logger.py unless
 something already answers on localhost:clock_log_port.  Status is polled every ~3 s: Thalamus, camera node,
 and for each laptop address whether the laptop answers (newest ping row of the local clock log), plus this
 computer's IPv4 addresses.  On close only the children this window started are stopped.
 
 Settings: satellite/configs/camera_pc.local.json (git-ignored, created with defaults on the first run);
-"Settings..." switches the cable and router connections on/off (use_cable, use_router) and edits their laptop addresses.  Logs: satellite/logs/camera_thalamus.log, clock_logger.log.
+"Settings..." switches the cable and router connections on/off (use_cable, use_router), edits their laptop addresses and,
+when the config has WEBCAM nodes, sets the webcam exposure (one setting for both webcams: exposure step, gain, "Use
+automatic" / "Back to fixed" buttons).  Exposure changes are applied to the webcams live (300 ms after the last change, in a
+worker thread, also while Thalamus streams) so the preview shows the effect; OK saves, Cancel applies the old values again;
+OK with only exposure changes does not restart the clock logger.  A v4l2-ctl failure shows under Details ("Webcams").  Logs: satellite/logs/camera_thalamus.log, clock_logger.log.
 
 --fake: nothing is started or contacted; canned values are shown (for screenshots).
 Threads: as in satellite_window.py: the GUI thread never blocks; workers put results on a queue drained by a
@@ -30,12 +35,14 @@ import argparse
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Optional
 
 _HERE = Path(__file__).resolve().parent
 for _p in (str(_HERE.parent), str(_HERE)):
@@ -83,6 +90,10 @@ class Controller:
         self.sat_cfg = sat_cfg
         self.webcam_problems: list = []        # red "Webcam" rows: a webcam that is not plugged in
         self.webcam_errors: list = []          # v4l2-ctl failures (Details)
+        self.run = subprocess.run              # v4l2-ctl runner (tests replace it)
+        self.by_id_dir = ws.BY_ID_DIR
+        self.exposure_lock = threading.Lock()  # one live v4l2-ctl run at a time; the newest request wins
+        self.exposure_pending = cl.webcam_exposure(settings)
         self.camera_nodes = cl.camera_nodes(settings, sat_cfg)
         self.connected = False
         self.control_error = None
@@ -130,7 +141,7 @@ class Controller:
         out = _HERE / "configs" / "satellite_webcam.local.json"
         try:
             problems, errors = ws.prepare(cl.satellite_config_path(self.settings), out,
-                                          self.settings.get("webcam_controls"))
+                                          cl.webcam_controls(self.settings), self.by_id_dir, self.run)
             resolved = json.loads(out.read_text(encoding="utf-8"))
         except Exception as exc:
             problems, errors, resolved = ["webcam configuration failed: " + _short(exc)], [], None
@@ -141,6 +152,20 @@ class Controller:
         if missing and not self.settings.get("camera_nodes"):
             self.camera_nodes = [n for n in self.camera_nodes if n not in missing]
         self.thal_svc.proc.env = cl.thalamus_env(self.settings, sys.executable, config=out)
+
+    def apply_webcam_exposure_live(self, exposure: dict):
+        """Settings dialog: set this exposure on the webcams now (worker thread; also while Thalamus streams), not
+        saved.  --fake: nothing is executed.  A v4l2-ctl failure ends up in webcam_errors (Details)."""
+        self.exposure_pending = cl.webcam_exposure({"webcam_exposure": exposure})
+        if self.fake or not ws.has_webcam_nodes(self.sat_cfg):
+            return
+        self._spawn("webcam", self._exposure_job)
+
+    def _exposure_job(self):
+        with self.exposure_lock:
+            controls = cl.webcam_controls(dict(self.settings, webcam_exposure=self.exposure_pending))
+            _problems, errors = ws.apply_to_webcams(self.sat_cfg, controls, self.by_id_dir, self.run)
+        return {"errors": errors}
 
     def _logger_proc(self):
         if not cl.laptop_servers(self.settings):    # clock_logger.py needs at least one --server
@@ -279,6 +304,8 @@ class Controller:
                 self.laptops = res.get("laptops", [])
                 self.clock_error = res.get("error")
                 self.addresses = res.get("addresses", self.addresses)
+            elif name == "webcam":
+                self.webcam_errors = [res["error"]] if "error" in res else res.get("errors", [])
             elif name == "restart":
                 self.note = res.get("note")
 
@@ -368,8 +395,16 @@ class Controller:
         self.last_camera_try = -1e9
         self.last_poll = -1e9
 
-    def apply_settings(self, cable: str, router: str, use_cable: bool = True, use_router: bool = True):
-        """Settings dialog OK: save; restart the clock logger only if this window started it."""
+    def apply_settings(self, cable: str, router: str, use_cable: bool = True, use_router: bool = True,
+                       webcam_exposure: Optional[dict] = None):
+        """Settings dialog OK: save; restart the clock logger only if this window started it and a connection
+        setting changed (an OK with only exposure changes leaves the logger alone).  webcam_exposure (already applied
+        live by the dialog) is repaired and stored; None keeps the old one."""
+        before = (self.settings.get("laptop_address_cable"), self.settings.get("laptop_address_router"),
+               bool(self.settings.get("use_cable", True)), bool(self.settings.get("use_router", True)))
+        if webcam_exposure is not None:
+            self.settings["webcam_exposure"] = cl.webcam_exposure({"webcam_exposure": webcam_exposure})
+            self.exposure_pending = dict(self.settings["webcam_exposure"])
         self.settings["laptop_address_cable"] = cable.strip()
         self.settings["laptop_address_router"] = router.strip()
         self.settings["use_cable"] = bool(use_cable)
@@ -379,7 +414,9 @@ class Controller:
         self.settings_warning = cl.save_settings(self.settings, self.settings_path)
         svc = self.logger_svc
         external = self.states["logger"]["state"] == "found"
-        if not external:
+        if (cable.strip(), router.strip(), bool(use_cable), bool(use_router)) == before:
+            pass                                    # nothing about the laptop connections changed
+        elif not external:
             old = svc.proc
 
             def restart():
@@ -462,7 +499,9 @@ def build_window(ctrl: Controller):
     W = sw.build(q)
 
     class SettingsDialog(q.QDialog):
-        """Connections to the laptop's clock: each one on/off with its laptop address (kept when off)."""
+        """Connections to the laptop's clock: each one on/off with its laptop address (kept when off); and, when the
+        config has WEBCAM nodes, the webcam exposure (applied live through ctrl, undone by Cancel)."""
+        APPLY_DELAY_MS = 300
 
         def __init__(self, parent, s):
             super().__init__(parent)
@@ -491,6 +530,12 @@ def build_window(ctrl: Controller):
             hint = q.QLabel("A connection that is off is not pinged; its address is kept.")
             hint.setStyleSheet("color: #777;")
             v.addWidget(hint)
+            self.has_exposure = ws.has_webcam_nodes(ctrl.sat_cfg)
+            self.exposure_start = cl.webcam_exposure(s)      # what Cancel puts back
+            self.exposure_sent = dict(self.exposure_start)   # what the webcams were last told
+            self.exposure_mode = self.exposure_start["mode"]
+            if self.has_exposure:
+                self._build_exposure(v)
             self.error = q.QLabel("")
             self.error.setWordWrap(True)
             self.error.setStyleSheet("color: #d32f2f;")
@@ -500,6 +545,103 @@ def build_window(ctrl: Controller):
             self.bb.rejected.connect(self.reject)
             v.addWidget(self.bb)
             self.check()
+
+        def _build_exposure(self, v):
+            box = q.QGroupBox("Webcam exposure")
+            grid = q.QGridLayout(box)
+            self.exposure_combo = q.QComboBox()
+            for step in cl.EXPOSURE_STEPS:
+                self.exposure_combo.addItem(cl.exposure_label(step), step)
+            self.gain_slider = q.QSlider(q.Qt.Orientation.Horizontal)
+            self.gain_spin = q.QSpinBox()
+            for w in (self.gain_slider, self.gain_spin):
+                w.setRange(*cl.GAIN_RANGE)
+            self.exposure_combo.setCurrentIndex(
+                max(0, self.exposure_combo.findData(self.exposure_start["exposure_time_absolute"])))
+            self.gain_slider.setValue(self.exposure_start["gain"])
+            self.gain_spin.setValue(self.exposure_start["gain"])
+            grid.addWidget(q.QLabel("Exposure"), 0, 0)
+            grid.addWidget(self.exposure_combo, 0, 1, 1, 2)
+            grid.addWidget(q.QLabel("Gain"), 1, 0)
+            grid.addWidget(self.gain_slider, 1, 1)
+            grid.addWidget(self.gain_spin, 1, 2)
+            self.auto_btn = q.QPushButton("Use automatic")
+            self.fixed_btn = q.QPushButton("Back to fixed (%g ms, gain %d)" % (
+                cl.DEFAULT_EXPOSURE["exposure_time_absolute"] / 10, cl.DEFAULT_EXPOSURE["gain"]))
+            btns = q.QHBoxLayout()
+            btns.addWidget(self.auto_btn)
+            btns.addWidget(self.fixed_btn)
+            grid.addLayout(btns, 2, 0, 1, 3)
+            self.exposure_status = q.QLabel("")
+            grid.addWidget(self.exposure_status, 3, 0, 1, 3)
+            grid.setColumnStretch(1, 1)
+            v.addWidget(box)
+            hint = q.QLabel("Automatic exposure runs slightly below 30 frames/s (29.93); fixed 31.2 ms runs at 30.0.")
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color: #777;")
+            v.addWidget(hint)
+            self.apply_timer = q.QTimer(self)
+            self.apply_timer.setSingleShot(True)
+            self.apply_timer.setInterval(self.APPLY_DELAY_MS)
+            self.apply_timer.timeout.connect(self.send_exposure)
+            self.exposure_combo.currentIndexChanged.connect(self.exposure_changed)
+            self.gain_slider.valueChanged.connect(self.gain_spin.setValue)
+            self.gain_spin.valueChanged.connect(self.gain_slider.setValue)
+            self.gain_slider.valueChanged.connect(self.exposure_changed)
+            self.auto_btn.clicked.connect(lambda: self.set_exposure_mode("auto"))
+            self.fixed_btn.clicked.connect(self.back_to_fixed)
+            self.show_exposure_mode()
+
+        def exposure(self) -> dict:
+            """The exposure the dialog shows now (a webcam_exposure setting value)."""
+            if not self.has_exposure:
+                return dict(self.exposure_start)
+            return {"mode": self.exposure_mode, "exposure_time_absolute": int(self.exposure_combo.currentData()),
+                    "gain": int(self.gain_slider.value())}
+
+        def show_exposure_mode(self):
+            auto = self.exposure_mode == "auto"
+            for w in (self.exposure_combo, self.gain_slider, self.gain_spin):
+                w.setEnabled(not auto)
+            self.auto_btn.setEnabled(not auto)
+            self.exposure_status.setText(cl.exposure_status(self.exposure()))
+
+        def set_exposure_mode(self, mode):
+            self.exposure_mode = mode
+            self.exposure_changed()
+
+        def back_to_fixed(self):
+            self.exposure_mode = "fixed"
+            self.exposure_combo.setCurrentIndex(self.exposure_combo.findData(cl.DEFAULT_EXPOSURE["exposure_time_absolute"]))
+            self.gain_slider.setValue(cl.DEFAULT_EXPOSURE["gain"])
+            self.exposure_changed()      # (also when the values were already the default: the mode changed)
+
+        def exposure_changed(self, *_):
+            if not hasattr(self, "apply_timer"):
+                return
+            self.show_exposure_mode()
+            self.apply_timer.start()               # debounce: a slider drag sends one request, not one per step
+
+        def send_exposure(self):
+            """Tell the webcams the dialog's exposure (worker thread in ctrl; this never blocks Qt)."""
+            self.apply_timer.stop()
+            e = self.exposure()
+            if e != self.exposure_sent:
+                self.exposure_sent = e
+                ctrl.apply_webcam_exposure_live(e)
+
+        def accept(self):
+            if self.has_exposure:
+                self.send_exposure()               # a change still waiting for the 300 ms is sent now
+            super().accept()
+
+        def reject(self):
+            if self.has_exposure:
+                self.apply_timer.stop()
+                if self.exposure_sent != self.exposure_start:
+                    self.exposure_sent = dict(self.exposure_start)
+                    ctrl.apply_webcam_exposure_live(self.exposure_start)   # Cancel: the previous values again
+            super().reject()
 
         def check(self, *_):
             if not hasattr(self, "bb"):          # signals fire while __init__ is still building the widgets
@@ -646,7 +788,8 @@ def build_window(ctrl: Controller):
                 d = self.make_settings_dialog()
                 if d.exec():
                     ctrl.apply_settings(d.cable.text(), d.router.text(),
-                                        d.use_cable.isChecked(), d.use_router.isChecked())
+                                        d.use_cable.isChecked(), d.use_router.isChecked(),
+                                        d.exposure() if d.has_exposure else None)
                     self.refresh()
             except Exception as exc:
                 q.QMessageBox.warning(self, "Settings", "Settings could not be opened or saved:\n%s" % _short(exc))

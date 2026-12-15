@@ -1,6 +1,6 @@
 """Pure logic of the satellite camera-computer window (no Qt, no thalamus, no network; tests:
 tests/test_camera_pc_logic.py): settings, child command lines, `ip -4 -br addr` parsing, clock-log rows
--> "answering / no answer" text, and the colour decision."""
+-> "answering / no answer" text, the colour decision, and the webcam exposure setting (repair, v4l2 controls)."""
 from __future__ import annotations
 
 import csv
@@ -30,7 +30,10 @@ DEFAULT_SETTINGS = {
     "use_router": True,              # ping the laptop over the router (only when its address is set)
     "camera_nodes": [],              # camera nodes to switch on; [] = every camera node (THORCAM, WEBCAM, FFMPEG) in the config
     "satellite_config": "configs/satellite_webcam.json",   # relative to satellite/; "configs/satellite_thorcam.json" = Thorlabs cameras
-    "webcam_controls": {"exposure_dynamic_framerate": 0, "auto_exposure": 3},   # v4l2-ctl controls set on every WEBCAM before capture
+    "webcam_controls": {"exposure_dynamic_framerate": 0},   # other v4l2-ctl controls set on every WEBCAM (exposure and gain: webcam_exposure)
+    # Exposure of both webcams (one setting). Fixed (default): measured on both C920, fixed 312 (31.2 ms) runs at a true
+    # 30.0 frames/s, automatic at 29.93.
+    "webcam_exposure": {"mode": "fixed", "exposure_time_absolute": 312, "gain": 128},
     "thalamus_port": 50050,
     "clock_log_port": 50061,
     "certs_dir": "~/certs",
@@ -66,6 +69,59 @@ def load_settings(path: Path = SETTINGS_PATH) -> tuple[dict, Optional[str]]:
     else:
         warning = save_settings(s, path)
     return s, warning
+
+
+# ---------------------------------------------------------------- webcam exposure
+EXPOSURE_STEPS = (312, 156, 78, 39, 19, 9, 5, 3)   # exposure_time_absolute (0.1 ms) the C920 accepts and that fit 30 frames/s
+GAIN_RANGE = (0, 255)
+DEFAULT_EXPOSURE = DEFAULT_SETTINGS["webcam_exposure"]
+EXPOSURE_KEYS = ("auto_exposure", "exposure_time_absolute", "gain")   # controls owned by webcam_exposure
+
+
+def webcam_exposure(settings: dict) -> dict:
+    """The webcam_exposure setting, repaired: a missing, partial or bad value falls back to the default of that
+    field (mode "fixed", 312, gain 128); never raises."""
+    raw = settings.get("webcam_exposure") if isinstance(settings, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(DEFAULT_EXPOSURE)
+    if raw.get("mode") in ("fixed", "auto"):
+        out["mode"] = raw["mode"]
+    e, g = raw.get("exposure_time_absolute"), raw.get("gain")
+    if isinstance(e, int) and not isinstance(e, bool) and e in EXPOSURE_STEPS:
+        out["exposure_time_absolute"] = e
+    if isinstance(g, int) and not isinstance(g, bool) and GAIN_RANGE[0] <= g <= GAIN_RANGE[1]:
+        out["gain"] = g
+    return out
+
+
+def webcam_controls(settings: dict) -> dict:
+    """The final v4l2-ctl controls for every webcam, in the order they are applied: the setting webcam_controls
+    without auto_exposure / exposure_time_absolute / gain, then those from webcam_exposure (fixed: auto_exposure 1
+    (manual) before exposure_time_absolute and gain; auto: auto_exposure 3 only)."""
+    base = settings.get("webcam_controls") if isinstance(settings, dict) else None
+    base = base if isinstance(base, dict) else DEFAULT_SETTINGS["webcam_controls"]
+    out = {k: v for k, v in base.items() if k not in EXPOSURE_KEYS}
+    e = webcam_exposure(settings)
+    if e["mode"] == "auto":
+        out["auto_exposure"] = 3
+    else:
+        out["auto_exposure"] = 1
+        out["exposure_time_absolute"] = e["exposure_time_absolute"]
+        out["gain"] = e["gain"]
+    return out
+
+
+def exposure_label(step: int) -> str:
+    """312 -> "31.2 ms (default)", 156 -> "15.6 ms" (exposure_time_absolute is in 0.1 ms)."""
+    return "%g ms%s" % (step / 10, " (default)" if step == DEFAULT_EXPOSURE["exposure_time_absolute"] else "")
+
+
+def exposure_status(exposure: dict) -> str:
+    """One line for the Settings dialog: the current mode."""
+    e = webcam_exposure({"webcam_exposure": exposure})
+    if e["mode"] == "auto":
+        return "Exposure mode: automatic (the webcams choose)"
+    return "Exposure mode: fixed, %g ms, gain %d" % (e["exposure_time_absolute"] / 10, e["gain"])
 
 
 def save_settings(settings: dict, path: Path = SETTINGS_PATH) -> Optional[str]:

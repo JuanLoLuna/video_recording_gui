@@ -162,6 +162,40 @@ class ApplyControlsTests(unittest.TestCase):
         self.assertEqual(r.calls, [])
 
 
+class DefaultControlsTests(unittest.TestCase):
+    def test_default_is_fixed_exposure_in_the_right_order(self):
+        self.assertEqual(list(ws.DEFAULT_CONTROLS.items()),
+                         [("exposure_dynamic_framerate", 0), ("auto_exposure", 1),
+                          ("exposure_time_absolute", 312), ("gain", 128)])
+        r = Runner()
+        ws.apply_controls("/dev/video0", ws.DEFAULT_CONTROLS, r)
+        self.assertEqual(r.calls[0][3:], ["-c", "exposure_dynamic_framerate=0", "-c", "auto_exposure=1",
+                                          "-c", "exposure_time_absolute=312", "-c", "gain=128"])
+
+
+class ApplyToWebcamsTests(Base):
+    def test_applies_to_each_webcam_found_without_writing(self):
+        by_id = fake_dev(self.root, BOTH)
+        template = json.loads(TEMPLATE_PATH.read_text())
+        r = Runner()
+        problems, errors = ws.apply_to_webcams(template, {"auto_exposure": 3}, by_id, r)
+        self.assertEqual((problems, errors), ([], []))
+        self.assertEqual([c[1:3] for c in r.calls], [["-d", "/dev/video0"], ["-d", "/dev/video2"]])
+        self.assertTrue(all(c[-2:] == ["-c", "auto_exposure=3"] for c in r.calls))
+        self.assertIn("Serial", json.dumps(template))       # the template itself is untouched
+
+    def test_missing_webcam_is_a_problem_and_errors_are_collected(self):
+        by_id = fake_dev(self.root, {C920 % ("5D87D76F", 0): "video2"})
+        problems, errors = ws.apply_to_webcams(json.loads(TEMPLATE_PATH.read_text()), {"gain": 1}, by_id,
+                                               Runner(returncode=1, stderr="boom\n"))
+        self.assertEqual(problems, ["webcam ACA0382F is not plugged in"])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("boom", errors[0])
+
+    def test_never_raises(self):
+        self.assertEqual(ws.apply_to_webcams(None, {"gain": 1}, "/nonexistent", Runner())[1], [])
+
+
 class PrepareAndCliTests(Base):
     def test_prepare_writes_config_and_applies_controls_to_found_webcams(self):
         by_id = fake_dev(self.root, {C920 % ("5D87D76F", 0): "video2"})

@@ -9,7 +9,10 @@ name, description} into a copy of the config.  The link ending in video-index1 i
 webcam, not a capture device: it is never used.
 
 Webcam controls are lost when a webcam is unplugged, so they are set before capture with v4l2-ctl (for example
-exposure_dynamic_framerate=0, without which the webcam drops to 15 frames/s in dim light).
+exposure_dynamic_framerate=0, without which the webcam drops to 15 frames/s in dim light).  The default is a FIXED
+exposure (auto_exposure=1, exposure_time_absolute=312 = 31.2 ms, gain=128): measured on both C920, fixed runs at a
+true 30.0 frames/s, automatic at 29.93.  apply_to_webcams() sets
+controls on the webcams that are plugged in while Thalamus is streaming (the window's Settings dialog uses it).
 
 No Qt, no Thalamus; tests: tests/test_webcam_setup.py (fake /dev folder, fake command runner).
 
@@ -31,7 +34,10 @@ from typing import Callable, Optional
 
 BY_ID_DIR = "/dev/v4l/by-id"
 DEFAULT_NAME = "HD Pro Webcam C920"
-DEFAULT_CONTROLS = {"exposure_dynamic_framerate": 0, "auto_exposure": 3}
+# Fixed exposure: the C920 runs at 30.0 frames/s fixed, 29.93 on automatic.  Order matters:
+# auto_exposure (1 = manual, 3 = automatic) before exposure_time_absolute (0.1 ms; the C920 rounds down to 3, 5, 9, 19,
+# 39, 78, 156, 312).  Same as camera_pc_logic.webcam_controls() with the default settings.
+DEFAULT_CONTROLS = {"exposure_dynamic_framerate": 0, "auto_exposure": 1, "exposure_time_absolute": 312, "gain": 128}
 V4L2_CTL = "/usr/bin/v4l2-ctl"
 
 
@@ -118,6 +124,24 @@ def prepare(template_path, out_path, controls: Optional[dict] = None, by_id_dir=
         cam = node.get("Camera")
         if node.get("type") == "WEBCAM" and isinstance(cam, dict) and "index" in cam:
             err = apply_controls("/dev/video%d" % cam["index"], DEFAULT_CONTROLS if controls is None else controls, run)
+            if err:
+                errors.append(err)
+    return problems, errors
+
+
+def apply_to_webcams(template: dict, controls: dict, by_id_dir=BY_ID_DIR,
+                     run: Callable = subprocess.run) -> tuple[list[str], list[str]]:
+    """Apply the controls to every webcam of the template that is plugged in now (live, while Thalamus streams).
+    Returns (problems, control_errors) like prepare(); writes nothing.  Never raises."""
+    try:
+        config, problems = resolve_config(template or {}, by_id_dir)
+    except Exception as exc:
+        return ["webcam configuration failed: %s: %s" % (type(exc).__name__, exc)], []
+    errors = []
+    for node in config.get("nodes", []):
+        cam = node.get("Camera")
+        if node.get("type") == "WEBCAM" and isinstance(cam, dict) and "index" in cam:
+            err = apply_controls("/dev/video%d" % cam["index"], controls, run)
             if err:
                 errors.append(err)
     return problems, errors

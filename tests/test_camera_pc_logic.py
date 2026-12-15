@@ -335,7 +335,7 @@ class CameraNodesTest(unittest.TestCase):
     def test_satellite_config_setting(self):
         s = cl.DEFAULT_SETTINGS
         self.assertEqual(s["satellite_config"], "configs/satellite_webcam.json")
-        self.assertEqual(s["webcam_controls"], {"exposure_dynamic_framerate": 0, "auto_exposure": 3})
+        self.assertEqual(s["webcam_controls"], {"exposure_dynamic_framerate": 0})
         self.assertEqual(cl.satellite_config_path({}), cl._HERE / "configs" / "satellite_webcam.json")
         old = cl.satellite_config_path({"satellite_config": "configs/satellite_thorcam.json"})
         self.assertEqual(old, cl._HERE / "configs" / "satellite_thorcam.json")
@@ -568,3 +568,74 @@ class ConnectionSwitchTest(unittest.TestCase):
         self.assertTrue(cl.validate_connections(True, "192.168.50.999", False, ""))
         self.assertTrue(cl.validate_connections(False, "", True, "192.168"))
         self.assertEqual(cl.validate_connections(False, "garbage!!", True, "10.0.0.1"), [])  # off: not checked
+
+
+class WebcamExposureTest(unittest.TestCase):
+    FIXED = {"exposure_dynamic_framerate": 0, "auto_exposure": 1, "exposure_time_absolute": 312, "gain": 128}
+
+    def test_default_is_fixed(self):
+        self.assertEqual(cl.DEFAULT_SETTINGS["webcam_exposure"], {"mode": "fixed", "exposure_time_absolute": 312, "gain": 128})
+        self.assertEqual(cl.webcam_controls(cl.DEFAULT_SETTINGS), self.FIXED)
+
+    def test_control_order_auto_exposure_before_exposure_time(self):
+        keys = list(cl.webcam_controls(cl.DEFAULT_SETTINGS))
+        self.assertEqual(keys, ["exposure_dynamic_framerate", "auto_exposure", "exposure_time_absolute", "gain"])
+
+    def test_auto_mode_sets_only_auto_exposure(self):
+        s = dict(cl.DEFAULT_SETTINGS, webcam_exposure={"mode": "auto", "exposure_time_absolute": 78, "gain": 10})
+        self.assertEqual(cl.webcam_controls(s), {"exposure_dynamic_framerate": 0, "auto_exposure": 3})
+
+    def test_fixed_values_used(self):
+        s = dict(cl.DEFAULT_SETTINGS, webcam_exposure={"mode": "fixed", "exposure_time_absolute": 78, "gain": 0})
+        self.assertEqual(cl.webcam_controls(s)["exposure_time_absolute"], 78)
+        self.assertEqual(cl.webcam_controls(s)["gain"], 0)
+
+    def test_old_webcam_controls_exposure_keys_are_dropped(self):
+        s = dict(cl.DEFAULT_SETTINGS, webcam_controls={"exposure_dynamic_framerate": 0, "auto_exposure": 3,
+                                                       "exposure_time_absolute": 5, "gain": 3, "brightness": 100})
+        got = cl.webcam_controls(s)
+        self.assertEqual(got, {"exposure_dynamic_framerate": 0, "brightness": 100, "auto_exposure": 1,
+                               "exposure_time_absolute": 312, "gain": 128})
+
+    def test_bad_and_partial_values_fall_back_to_defaults(self):
+        D = cl.DEFAULT_EXPOSURE
+        for bad in (None, "x", 5, [], {}, {"mode": "fast"}, {"exposure_time_absolute": "312"}):
+            self.assertEqual(cl.webcam_exposure({"webcam_exposure": bad}), D, bad)
+        self.assertEqual(cl.webcam_exposure({}), D)
+        self.assertEqual(cl.webcam_exposure(None), D)
+        got = cl.webcam_exposure({"webcam_exposure": {"mode": "auto", "exposure_time_absolute": 333, "gain": 300}})
+        self.assertEqual(got, {"mode": "auto", "exposure_time_absolute": 312, "gain": 128})     # 333 is not a step
+        got = cl.webcam_exposure({"webcam_exposure": {"exposure_time_absolute": 39, "gain": -1}})
+        self.assertEqual(got, {"mode": "fixed", "exposure_time_absolute": 39, "gain": 128})
+        self.assertEqual(cl.webcam_exposure({"webcam_exposure": {"gain": True}})["gain"], 128)
+        self.assertEqual(cl.webcam_exposure({"webcam_exposure": {"gain": 12.5}})["gain"], 128)
+
+    def test_bad_webcam_controls_never_raise(self):
+        for bad in (None, "x", [1], 3):
+            self.assertEqual(cl.webcam_controls({"webcam_controls": bad}),
+                             {"exposure_dynamic_framerate": 0, "auto_exposure": 1,
+                              "exposure_time_absolute": 312, "gain": 128})
+        self.assertEqual(cl.webcam_controls(None), self.FIXED)
+
+    def test_labels_and_status(self):
+        self.assertEqual([cl.exposure_label(x) for x in cl.EXPOSURE_STEPS],
+                         ["31.2 ms (default)", "15.6 ms", "7.8 ms", "3.9 ms", "1.9 ms", "0.9 ms", "0.5 ms", "0.3 ms"])
+        self.assertEqual(cl.exposure_status(cl.DEFAULT_EXPOSURE), "Exposure mode: fixed, 31.2 ms, gain 128")
+        self.assertIn("automatic", cl.exposure_status({"mode": "auto"}))
+
+    def test_migration_of_an_old_settings_file(self):
+        old = {"laptop_address_cable": "10.0.0.2",
+               "webcam_controls": {"exposure_dynamic_framerate": 0, "auto_exposure": 3}}
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            p.write_text(json.dumps(old))
+            s, warn = cl.load_settings(p)
+            self.assertIsNone(warn)
+            self.assertEqual(s["webcam_exposure"], cl.DEFAULT_EXPOSURE)          # key added and saved
+            self.assertEqual(json.loads(p.read_text())["webcam_exposure"], cl.DEFAULT_EXPOSURE)
+            self.assertEqual(cl.webcam_controls(s), self.FIXED)                  # old auto_exposure 3 no longer wins
+
+    def test_webcam_setup_defaults_match(self):
+        import webcam_setup as ws
+        self.assertEqual(ws.DEFAULT_CONTROLS, cl.webcam_controls(cl.DEFAULT_SETTINGS))
+        self.assertEqual(list(ws.DEFAULT_CONTROLS), list(cl.webcam_controls(cl.DEFAULT_SETTINGS)))

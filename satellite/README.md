@@ -312,13 +312,25 @@ The two Thorlabs cameras are replaced by two Logitech C920 USB webcams on the sa
   By hand: `python3 satellite/webcam_setup.py satellite/configs/satellite_webcam.json satellite/configs/satellite_webcam.local.json`
   (prints the problems, exit code 1 when a webcam is missing).
 - **Controls before capture.** Webcam controls are lost when a webcam is unplugged, so before the camera Thalamus starts
-  the window runs `v4l2-ctl -d /dev/videoN -c exposure_dynamic_framerate=0 -c auto_exposure=3` on each webcam found
-  (without `exposure_dynamic_framerate=0` the webcam drops to 15 frames/s in dim light). A missing or failing
-  `v4l2-ctl` does not stop the start; the text appears in Details.
+  the window runs `v4l2-ctl -d /dev/videoN -c exposure_dynamic_framerate=0 -c auto_exposure=1 -c exposure_time_absolute=312 -c gain=128`
+  on each webcam found (without `exposure_dynamic_framerate=0` the webcam drops to 15 frames/s in dim light). A missing or
+  failing `v4l2-ctl` does not stop the start; the text appears in Details.
+- **Webcam exposure (Settings dialog).** Fixed exposure is the default (`auto_exposure=1`, `exposure_time_absolute=312` =
+  31.2 ms, `gain=128`): measured on both C920, fixed runs at a true 30.0 frames/s and automatic at 29.93. Setting
+  `webcam_exposure` = `{"mode": "fixed"|"auto", "exposure_time_absolute": 312, "gain": 128}` is shared by both webcams;
+  `webcam_controls` keeps only the other controls (default `{"exposure_dynamic_framerate": 0}`) and any
+  `auto_exposure` / `exposure_time_absolute` / `gain` in it is ignored, so old settings files (which had `auto_exposure` 3)
+  come out fixed. "Settings..." has a group "Webcam exposure" (only when the config has WEBCAM nodes): an Exposure
+  drop-down with the steps the C920 accepts (31.2, 15.6, 7.8, 3.9, 1.9, 0.9, 0.5, 0.3 ms; `exposure_time_absolute` is in
+  0.1 ms and the camera silently rounds other values down), a Gain slider 0-255, "Use automatic" (`auto_exposure=3`; drop-down
+  and slider greyed out) and "Back to fixed (31.2 ms, gain 128)". Changes are applied to the webcams live 300 ms after the
+  last one, in a worker thread, also while Thalamus streams, so the preview shows the effect; OK saves, Cancel applies
+  the old values again. OK with only exposure changes does not restart the clock logger (it restarts only when a laptop
+  address or switch changed). A `v4l2-ctl` failure appears in Details ("Webcams"). `--fake` executes nothing.
 - **Satellite camera computer window** (`camera_pc_window.py`). New settings in `configs/camera_pc.local.json`:
   `satellite_config` (default `configs/satellite_webcam.json`, relative to `satellite/`; `configs/satellite_thorcam.json`
-  selects the old Thorlabs cameras, which behave as before) and `webcam_controls` (default
-  `{"exposure_dynamic_framerate": 0, "auto_exposure": 3}`). Only when the window itself starts the camera Thalamus and
+  selects the old Thorlabs cameras, which behave as before) and `webcam_controls` and `webcam_exposure` (defaults
+  `{"exposure_dynamic_framerate": 0}` and fixed 31.2 ms / gain 128, see above). Only when the window itself starts the camera Thalamus and
   the config has WEBCAM nodes, it resolves the config to `configs/satellite_webcam.local.json` (git-ignored) and starts
   `launch_satellite.sh` with `THALAMUS_CONFIG` set to that file. A webcam that is not plugged in shows as a red
   "Webcam" row ("webcam ACA0382F is not plugged in"); its node is not switched on and the other webcam still starts.
