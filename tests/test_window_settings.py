@@ -444,6 +444,302 @@ class ControllerApplyTests(unittest.TestCase):
         self.assertEqual((ctrl.settings["output_dir"], ctrl.settings["network"]), ("D:/r", "router"))
         self.assertEqual(u["output_dir"], "D:/r")
 
+CERT_NAMES = ("ca.pem", "thalamus.internal.pem", "thalamus.internal-key.pem")
+
+
+def put_certs(folder, names=CERT_NAMES):
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    for n in names:
+        (Path(folder) / n).write_text("not a real certificate")
+
+
+class CertsLogicTests(unittest.TestCase):
+    def test_names_match_receiver_service(self):
+        import receiver_service as rs
+        self.assertEqual(wl.CERT_FILE_NAMES, tuple(rs.CERT_FILES.values()))
+
+    def test_all_present(self):
+        with tempfile.TemporaryDirectory() as d:
+            put_certs(d)
+            self.assertEqual(wl.missing_certs(d), [])
+            self.assertIsNone(wl.certs_problem(d))
+
+    def test_some_missing_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            put_certs(d, ("thalamus.internal.pem",))
+            self.assertEqual(wl.missing_certs(d), ["ca.pem", "thalamus.internal-key.pem"])
+            self.assertEqual(wl.certs_problem(d),
+                             "Certificates missing in %s: ca.pem, thalamus.internal-key.pem. "
+                             "Copy them there, or choose the right folder in Settings." % d)
+
+    def test_folder_not_found_is_different(self):
+        with tempfile.TemporaryDirectory() as d:
+            gone = os.path.join(d, "certs_renamed")
+            self.assertIsNone(wl.missing_certs(gone))
+            self.assertIn("folder not found", wl.certs_problem(gone))
+            self.assertNotIn("missing in", wl.certs_problem(gone))
+
+    def test_a_folder_named_like_a_file_does_not_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ca.pem").mkdir()
+            self.assertIn("ca.pem", wl.missing_certs(d))
+
+    def test_relative_path_is_an_error_empty_is_fine(self):
+        self.assertIsNotNone(wl.validate_certs_dir("certs"))
+        self.assertIsNone(wl.validate_certs_dir(""))
+        self.assertIsNone(wl.validate_certs_dir(str(Path(tempfile.gettempdir()))))
+
+    def test_default_folder_is_stored_as_empty(self):
+        self.assertEqual(wl.certs_setting_value(str(wl.DEFAULT_CERTS)), "")
+        self.assertEqual(wl.certs_setting_value("  "), "")
+        self.assertEqual(wl.certs_setting_value(" /x/certs "), "/x/certs")
+
+    def test_settings_updates_certs_dir(self):
+        cur = wl.normalize_settings({})
+        args = (cur, "cable", cur["satellite_address_cable"], "", cur["output_dir"])
+        self.assertEqual(wl.settings_updates(*args), {})                      # old callers: unchanged
+        self.assertEqual(wl.settings_updates(*args, certs_dir=None), {})
+        self.assertEqual(wl.settings_updates(*args, certs_dir=str(wl.DEFAULT_CERTS)), {})
+        self.assertEqual(wl.settings_updates(*args, certs_dir="/x/certs"), {"certs_dir": "/x/certs"})
+        cur2 = dict(cur, certs_dir="/x/certs")
+        self.assertEqual(wl.settings_updates(cur2, "cable", cur["satellite_address_cable"], "", cur["output_dir"],
+                                             certs_dir=str(wl.DEFAULT_CERTS)), {"certs_dir": ""})
+        self.assertEqual(wl.settings_updates(cur2, "cable", cur["satellite_address_cable"], "", cur["output_dir"],
+                                             certs_dir="/x/certs"), {})
+
+    def test_restart_plan_certs_changed(self):
+        p = wl.restart_plan("a", "a", True, certs_changed=True)
+        self.assertEqual((p["address_changed"], p["restart_receiver"], p["warn_not_started_here"]), (False, True, False))
+        p = wl.restart_plan("a", "a", False, True, certs_changed=True)
+        self.assertEqual((p["restart_receiver"], p["warn_not_started_here"]), (False, True))
+
+    def test_only_output_dir_change_plans_nothing(self):
+        self.assertFalse(wl.restart_plan("a", "a", True)["regenerate_config"])
+
+
+class CertsControl:
+    """Control that is not connected until connect() runs."""
+
+    def __init__(self, address, certs_dir):
+        self.certs_dir, self.is_connected, self.connects, self.closed = Path(certs_dir), False, 0, 0
+
+    @property
+    def connected(self):
+        return self.is_connected
+
+    def connect(self):
+        self.connects += 1
+        self.is_connected = True
+
+    def close(self):
+        self.closed += 1
+        self.is_connected = False
+
+    def get_node(self, name):
+        return {"name": name, "Running": True}
+
+    def set_node_property(self, *a):
+        pass
+
+
+class ControllerCertsTests(unittest.TestCase):
+    def make(self, certs, **over):
+        import satellite_window as sw
+        tmp = Path(tempfile.mkdtemp())
+        s = wl.normalize_settings({"preview_max_fps": 0, "receiver_address": "localhost:59999",
+                                   "start_clock_server": False, "certs_dir": str(certs), **over})
+        ctrl = sw.Controller(s, make_control=CertsControl, make_service=lambda: SimpleNamespace(clock_log_url=""))
+        ctrl.settings_path = tmp / "w.json"
+        self.spawned = []
+        up = []
+
+        class FakeProc:
+            def __init__(self):
+                self.polled = None
+            def poll(self):
+                return self.polled
+            def terminate(self):
+                self.polled = 0
+            def wait(self, t):
+                pass
+
+        def popen(argv, **kw):
+            self.spawned.append(list(argv))
+            up.append(True)
+            return FakeProc()
+        proc = ctrl.recv_svc.proc
+        proc.popen, proc.before_start, proc.cwd, proc.log_path = popen, None, tmp / "logs", tmp / "logs" / "r.log"
+        ctrl.recv_svc.probe = lambda: bool(up) and proc.alive      # the port answers once "started"
+        return sw, ctrl
+
+    def test_receiver_not_started_while_certs_are_missing_then_recovers(self):
+        with tempfile.TemporaryDirectory() as d:
+            certs = Path(d) / "certs"
+            put_certs(certs, ("ca.pem",))
+            sw, ctrl = self.make(certs)
+            res = ctrl._supervise()
+            msg = wl.certs_problem(certs)
+            self.assertEqual(self.spawned, [])
+            self.assertEqual(ctrl.control.connects, 0)
+            self.assertEqual(res, {"error": msg})
+            self.assertIn("thalamus.internal.pem", msg)
+            rows = {r[0]: r for r in ctrl.view()["rows"]}
+            self.assertEqual(rows["Receiver"][1:], (wl.RED, msg))
+            self.assertEqual(ctrl.view()["level"], wl.RED)
+            self.assertIn(msg, ctrl.view()["text"])
+            ctrl._supervise()                       # still missing: still not started, no exception
+            self.assertEqual(self.spawned, [])
+            put_certs(certs)                        # the files come back
+            ctrl._supervise()
+            self.assertEqual(len(self.spawned), 1)
+            self.assertEqual(self.spawned[0][self.spawned[0].index("--ca") + 1], str(certs / "ca.pem"))
+            ctrl._supervise()                       # now it answers: connects
+            self.assertEqual(ctrl.control.connects, 1)
+            self.assertNotEqual(dict((r[0], r[1]) for r in ctrl.view()["rows"])["Receiver"], wl.RED)
+
+    def test_folder_not_found_message_in_the_row(self):
+        with tempfile.TemporaryDirectory() as d:
+            sw, ctrl = self.make(Path(d) / "renamed")
+            ctrl._supervise()
+            self.assertEqual(self.spawned, [])
+            row = [r for r in ctrl.view()["rows"] if r[0] == "Receiver"][0]
+            self.assertEqual(row[1], wl.RED)
+            self.assertIn("folder not found", row[2])
+
+    def test_changing_certs_changes_argv_and_restarts(self):
+        with tempfile.TemporaryDirectory() as d:
+            old, new = Path(d) / "old", Path(d) / "new"
+            put_certs(old)
+            put_certs(new)
+            sw, ctrl = self.make(old)
+            ctrl._supervise()
+            ctrl._supervise()
+            self.assertEqual((len(self.spawned), ctrl.control.connects), (1, 1))
+            ctrl.connected = True
+            first = ctrl.recv_svc.proc.proc
+            ctrl.apply_settings({"certs_dir": str(new)})
+            self.assertEqual(ctrl.control.certs_dir, new)
+            self.assertEqual(ctrl.recv_svc.proc.argv[ctrl.recv_svc.proc.argv.index("--cert") + 1],
+                             str(new / "thalamus.internal.pem"))
+            self.assertTrue(ctrl.restarting)
+            for _ in range(300):
+                ctrl._drain(0)
+                if not ctrl.restarting:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(ctrl.restarting)
+            self.assertEqual(first.polled, 0)                      # the old receiver was stopped
+            self.assertEqual(len(self.spawned), 2)                 # and started again
+            self.assertEqual(self.spawned[1][self.spawned[1].index("--ca") + 1], str(new / "ca.pem"))
+            self.assertGreaterEqual(ctrl.control.closed, 1)
+
+    def test_changing_certs_to_a_bad_folder_restarts_but_does_not_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "old"
+            put_certs(old)
+            sw, ctrl = self.make(old)
+            ctrl._supervise()
+            ctrl.apply_settings({"certs_dir": str(Path(d) / "nope")})
+            for _ in range(300):
+                ctrl._drain(0)
+                if not ctrl.restarting:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(len(self.spawned), 1)
+            self.assertIn("folder not found", ctrl.receiver_error)
+
+    def test_certs_change_with_receiver_not_started_here_gives_notice(self):
+        with tempfile.TemporaryDirectory() as d:
+            sw, ctrl = self.make(Path(d) / "a")
+            ctrl.connected = True                       # something else answers
+            ctrl.apply_settings({"certs_dir": str(Path(d) / "b")})
+            self.assertEqual(ctrl.notice, (wl.ORANGE, wl.RESTART_WARNING))
+            self.assertFalse(ctrl.restarting)
+            self.assertEqual(ctrl.control.certs_dir, Path(d) / "b")
+
+    def test_recordings_folder_change_does_not_restart_or_touch_argv(self):
+        with tempfile.TemporaryDirectory() as d:
+            put_certs(Path(d) / "c")
+            sw, ctrl = self.make(Path(d) / "c")
+            ctrl._supervise()
+            argv = list(ctrl.recv_svc.proc.argv)
+            ctrl.apply_settings({"output_dir": "D:/new"})
+            self.assertFalse(ctrl.restarting)
+            self.assertIsNone(ctrl.notice)
+            self.assertEqual(ctrl.recv_svc.proc.argv, argv)
+
+    def test_connected_control_is_not_blocked_by_a_missing_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            sw, ctrl = self.make(Path(d) / "gone")
+            ctrl.control.is_connected = True
+            ctrl.recv_svc.probe = lambda: True
+            ctrl._supervise()
+            self.assertEqual(ctrl.service_states["receiver"]["state"], "found")
+
+    def test_save_and_apply_passes_certs_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            put_certs(Path(d) / "n")
+            sw, ctrl = self.make(Path(d) / "n")
+            vals = {"network": "cable", "address_cable": ctrl.settings["satellite_address_cable"],
+                    "address_router": "", "output_dir": ctrl.settings["output_dir"], "certs_dir": str(wl.DEFAULT_CERTS)}
+            ctrl.recv_svc.proc.proc = None
+            updates = sw.save_and_apply(ctrl, vals)
+            self.assertEqual(updates, {"certs_dir": ""})
+            self.assertEqual(json.loads(ctrl.settings_path.read_text())["certs_dir"], "")
+            self.assertEqual(ctrl.control.certs_dir, wl.DEFAULT_CERTS)
+
+
+
+class CertsDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PyQt6 import QtWidgets
+        except ImportError:
+            raise unittest.SkipTest("PyQt6 not installed")
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def dialog(self, **over):
+        import satellite_window as sw
+        from PyQt6 import QtWidgets
+        s = wl.normalize_settings({"output_dir": tempfile.gettempdir(), **over})
+        try:
+            import thalamus.qt  # noqa: F401
+            d = sw.build_settings_dialog(s)
+        except ImportError:   # no Thalamus here: an empty thalamus.qt makes the dialog fall back to PyQt6
+            import types
+            stub = types.ModuleType("thalamus.qt")
+            with mock.patch.dict(sys.modules, {"thalamus": types.ModuleType("thalamus"), "thalamus.qt": stub}):
+                d = sw.build_settings_dialog(s)
+        ok = d.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        return d, ok
+
+    def test_shows_effective_default_and_warns_without_blocking_ok(self):
+        with tempfile.TemporaryDirectory() as dd:
+            put_certs(dd, ("ca.pem",))
+            d, ok = self.dialog(certs_dir=dd)
+            self.assertEqual(d.certs.text(), dd)
+            self.assertIn("thalamus.internal.pem", d.certs_warning.text())
+            self.assertIn("e08a00", d.certs_warning.styleSheet())
+            self.assertTrue(ok.isEnabled())
+            self.assertEqual(d.error.text(), "")
+            put_certs(dd)
+            d.certs.setText(dd + "/")           # typing again re-checks
+            d.certs.setText(dd)
+            self.assertEqual(d.certs_warning.text(), "")
+            self.assertEqual(d.values()["certs_dir"], dd)
+        d, _ = self.dialog()
+        self.assertEqual(d.certs.text(), str(wl.DEFAULT_CERTS))
+
+    def test_relative_path_is_an_error_and_disables_ok(self):
+        d, ok = self.dialog()
+        d.certs.setText("certs")
+        self.assertFalse(ok.isEnabled())
+        self.assertIn("Certificates folder", d.error.text())
+        d.certs.setText("")                    # empty = default folder
+        self.assertTrue(ok.isEnabled())
+
 
 if __name__ == "__main__":
     unittest.main()

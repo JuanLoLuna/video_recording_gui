@@ -73,6 +73,35 @@ def make_service(control, runner=ok_runner, free=10**12, sleep=lambda s: None, *
         **{"verify_start_s": 0, **kw})
 
 
+class StreamCheckVerdictTests(unittest.TestCase):
+    """ReceiverService._stream_check: lost frames (satellite times) decide, late arrivals do not."""
+
+    def check(self, frames):
+        """frames: [(arrival_s, satellite_s or 0)] at 30 fps."""
+        with tempfile.TemporaryDirectory() as d:
+            raw = Path(d) / "rec.20260101.1"
+            raw.write_bytes(b"".join(_record("sat_cam1", int(a * 1e9), int(s * 1e9)) for a, s in frames))
+            return make_service(FakeControl())._stream_check(raw, Path(d) / "chk", "sat_cam1", 30.0)
+
+    def test_late_arrival_only_is_ok(self):
+        frames = [(5 + i / 30 + (0.3 if i >= 30 else 0), 9 + i / 30) for i in range(60)]
+        res = self.check(frames)
+        self.assertEqual((res["verdict"], res["dropped_frames"], res["lost_frames_source"], res["late_arrivals"]),
+                         ("ok", 0, "satellite", 1))
+        self.assertEqual(res["reasons"], [])
+
+    def test_lost_frame_is_a_problem(self):
+        frames = [(5 + i / 30, 9 + i / 30) for i in range(60) if i != 30]
+        res = self.check(frames)
+        self.assertEqual((res["verdict"], res["dropped_frames"], res["reasons"]), ("problems", 1, ["lost frames: 1"]))
+
+    def test_fallback_wording(self):
+        frames = [(5 + i / 30, 0) for i in range(60) if i != 30]
+        res = self.check(frames)
+        self.assertEqual((res["lost_frames_source"], res["late_arrivals"]), ("receiver", None))
+        self.assertEqual(res["reasons"], ["estimated dropped frames: 1 (from arrival times)"])
+
+
 class StartTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -234,6 +263,9 @@ class StopTests(unittest.TestCase):
         self.assertAlmostEqual(m["fps"], 15.0, places=3)
         self.assertEqual(m["stream_check"]["verdict"], "ok")
         self.assertEqual(m["stream_check"]["dropped_frames"], 0)
+        for sc_dict in (m["stream_check"], m["cameras"][0]["stream_check"]):
+            self.assertEqual(sc_dict["lost_frames_source"], "satellite")
+            self.assertEqual(sc_dict["late_arrivals"], 0)
         self.assertEqual(m["expected_fps"], 15.0)
 
     def test_no_recording_file_is_an_error(self):

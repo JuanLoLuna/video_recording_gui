@@ -87,6 +87,76 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(rep["expected"]["missing_vs_expected"], 0)
 
 
+def _lost_report(sat_idx, arrive=None, n=60):
+    """analyze() on frames at 30 fps: sat_idx = frame numbers that were really sent (satellite times),
+    arrive = optional arrival time per sent frame (s); default = regular."""
+    sat = [9 + i / 30 for i in sat_idx]   # 0 would mean "no satellite time"
+    recv = arrive if arrive is not None else [5 + t for t in sat]
+    return sc.analyze(recv, sat)
+
+
+class LostVersusLateTests(unittest.TestCase):
+    def test_late_arrival_with_regular_satellite_times_is_not_lost(self):
+        arrive = [5 + i / 30 for i in range(60)]
+        arrive[30:] = [t + 0.2 for t in arrive[30:]]      # frame 30 arrives 0.2 s late (a burst follows)
+        rep = _lost_report(range(60), arrive)
+        self.assertEqual((rep["lost_frames"], rep["lost_frames_source"]), (0, "satellite"))
+        self.assertEqual(rep["late_arrivals"], 1)
+        self.assertGreater(rep["receiver_time"]["estimated_dropped_frames"], 0)   # the old, wrong number
+
+    def test_one_lost_frame(self):
+        rep = _lost_report([i for i in range(60) if i != 30])
+        self.assertEqual((rep["lost_frames"], rep["lost_frames_source"], rep["late_arrivals"]), (1, "satellite", 0))
+
+    def test_one_lost_frame_with_jitter_below_2x(self):
+        sat = [9 + i / 30 for i in range(60) if i != 30]
+        sat = [t + (0.0004 if i % 2 else -0.0004) for i, t in enumerate(sat)]   # gap = 1.97x median
+        rep = sc.analyze([5 + t for t in sat], sat)
+        self.assertEqual(rep["lost_frames"], 1)
+
+    def test_two_lost_frames_in_a_row_and_apart(self):
+        self.assertEqual(_lost_report([i for i in range(60) if i not in (30, 31)])["lost_frames"], 2)
+        self.assertEqual(_lost_report([i for i in range(60) if i not in (10, 40)])["lost_frames"], 2)
+
+    def test_the_gap_of_a_lost_frame_is_not_a_late_arrival(self):
+        rep = _lost_report([i for i in range(60) if i not in (30, 31)])
+        self.assertEqual(rep["receiver_time"]["gap_count"], 1)
+        self.assertEqual((rep["lost_frames"], rep["late_arrivals"]), (2, 0))
+
+    def test_factors_are_stated(self):
+        rep = _lost_report(range(60))
+        self.assertEqual((rep["satellite_time"]["gap_factor"], rep["receiver_time"]["gap_factor"]), (1.5, 2.0))
+        text = sc.format_text({**rep, "node": "n"}, "x")
+        self.assertIn("gaps > 2x median", text)
+        self.assertIn("gaps > 1.5x median", text)
+        self.assertIn("Lost frames: 0", text)
+
+    def test_no_satellite_times_falls_back_to_arrival_times(self):
+        recv = [i / 30 for i in range(60) if i != 30]
+        rep = sc.analyze(recv, [0] * len(recv))
+        self.assertEqual((rep["lost_frames"], rep["lost_frames_source"], rep["late_arrivals"]), (1, "receiver", None))
+        self.assertIn("Estimated dropped frames: 1", sc.format_text({**rep, "node": "n"}, "x"))
+
+    def test_some_frames_without_satellite_time_falls_back(self):
+        recv = [i / 30 for i in range(60)]
+        sat = [t if i != 10 else 0 for i, t in enumerate(recv)]
+        self.assertEqual(sc.analyze(recv, sat)["lost_frames_source"], "receiver")
+
+    def test_non_increasing_satellite_times_do_not_crash(self):
+        sat = [1.0, 1.1, 1.1, 1.05, 1.2, 1.2, 1.2, 1.3]
+        rep = sc.analyze([5 + i * 0.1 for i in range(8)], sat)
+        self.assertEqual(rep["lost_frames_source"], "satellite")
+        self.assertGreaterEqual(rep["satellite_time"]["non_increasing_steps"], 3)
+        sc.format_text({**rep, "node": "n"}, "x")
+        same = sc.analyze([1, 2, 3], [7, 7, 7])      # median step 0
+        self.assertEqual(same["lost_frames"], 0)
+
+    def test_report_json_serialisable_and_one_frame(self):
+        json.dumps(_lost_report(range(60)))
+        rep = sc.analyze([1.0], [2.0])
+        self.assertIsNone(rep["lost_frames"])
+
+
 class FileTests(unittest.TestCase):
     def test_end_to_end_writes_reports(self):
         with tempfile.TemporaryDirectory() as d:

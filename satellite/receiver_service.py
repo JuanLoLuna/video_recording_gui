@@ -704,7 +704,7 @@ class ReceiverService:
                 "serial": cam["serial"], "node": cam["node"], "stream_node": cam["stream_node"],
                 "tag": cam["tag"], "frames": check.get("frames"), "fps": check.get("fps"),
                 "verdict": check.get("verdict"),
-                "stream_check": {k: check.get(k) for k in ("verdict", "reasons", "dropped_frames", "error")},
+                "stream_check": {k: check.get(k) for k in ("verdict", "reasons", "dropped_frames", "late_arrivals", "lost_frames_source", "error")},
                 "mp4": {"ok": mux["ok"], "error": mux.get("error"), "command": mux.get("command"),
                         "conversion": mux.get("conversion"),
                         "path": cfiles.get("mp4", {}).get("path")},
@@ -731,7 +731,7 @@ class ReceiverService:
             "raw_size_bytes_at_stop": size,
             "frames": check.get("frames"), "fps": check.get("fps"),
             "expected_fps": state["expected_fps"], "stream_node": state["stream_node"],
-            "stream_check": {k: check.get(k) for k in ("verdict", "reasons", "dropped_frames", "error")},
+            "stream_check": {k: check.get(k) for k in ("verdict", "reasons", "dropped_frames", "late_arrivals", "lost_frames_source", "error")},
             "mp4": {"ok": mux["ok"], "error": mux.get("error"), "command": mux.get("command"),
                     "conversion": mux.get("conversion")},
             "ok": cameras_ok, "cameras": cam_entries,
@@ -857,17 +857,20 @@ class ReceiverService:
         except Exception as exc:
             return {"verdict": "error", "error": "%s: %s" % (type(exc).__name__, exc), "reasons": []}
         rt = rep.get("receiver_time", {})
-        dropped = rt.get("estimated_dropped_frames")
+        source = rep.get("lost_frames_source")
+        dropped = rep.get("lost_frames", rt.get("estimated_dropped_frames"))
         frames = rep.get("frames", 0)
         duration = rt.get("duration_s")
         fps = (frames - 1) / duration if duration and frames > 1 else None
         reasons = list(rep.get("warnings", []))
         if rc != 0 or not frames:
             reasons.append("no frames stored")
-        if dropped:
-            reasons.append("estimated dropped frames: %s" % dropped)
+        if dropped:   # late arrivals (rep["late_arrivals"]) are not a problem: nothing was lost
+            reasons.append("lost frames: %s" % dropped if source == "satellite"
+                           else "estimated dropped frames: %s (from arrival times)" % dropped)
         return {"verdict": "ok" if not reasons else "problems", "reasons": reasons, "frames": frames,
                 "fps": fps, "dropped_frames": dropped,
+                "late_arrivals": rep.get("late_arrivals"), "lost_frames_source": source,
                 "txt": str(outdir / "report.txt"), "json": str(outdir / "report.json")}
 
     def _mux(self, raw: Path, out_mp4: Path, timeout_s: float, node: Optional[str] = None) -> dict:

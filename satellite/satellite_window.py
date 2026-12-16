@@ -15,8 +15,14 @@ this window started are stopped.  Start/Stop call receiver_service.ReceiverServi
 thread; the status line is polled every 2 s (receiver) and 10 s (satellite clock log).
 
 Settings dialog ("Settings..." button; disabled while recording or busy): choose the connection
-("Cable" or "Router (Wi-Fi)", each with its own satellite address) and the recordings folder (with a
-Browse button).  The dialog checks the address (IPv4 or host name) and that the folder can be written
+("Cable" or "Router (Wi-Fi)", each with its own satellite address), the recordings folder and the
+certificates folder (each with a Browse button; the certificates folder shows the default satellite/certs
+when the setting is empty).  Missing certificate files (ca.pem, thalamus.internal.pem,
+thalamus.internal-key.pem) show as an orange warning in the dialog and do not block OK; a relative
+certificates path does.  Without the files the window does not start the receiver Thalamus: the receiver
+row and the status line say which files are missing, and it starts by itself once they are there.  A changed
+certificates folder is used at once (receiver command line and connection) and restarts a receiver started
+by this window, like a new address.  The dialog checks the address (IPv4 or host name) and that the folder can be written
 (it is created on OK when missing); OK stays disabled while something is invalid.  On OK all changed keys
 are saved in one atomic write to the file below (other keys are kept) and applied at once, no restart:
 the next recording uses the new folder; a new satellite address is used by the clock-log fetch
@@ -52,7 +58,7 @@ Settings: satellite/configs/window.local.json (git-ignored; created with these d
   expected_fps       frame rate the stream check compares against                        30
   receiver_address   gRPC address of the receiver Thalamus on this laptop                "localhost:50070"
   certs_dir          folder with ca.pem, thalamus.internal.pem, thalamus.internal-key.pem;
-                     "" = satellite/certs
+                     "" = satellite/certs (in Settings: "Certificates folder")
   start_receiver     start the receiver Thalamus here when nothing answers on receiver_address   true
   show_thalamus_window  show the receiver Thalamus's own window (troubleshooting); false = it runs
                      off screen (Qt offscreen platform), messages only in satellite/logs/receiver.log  false
@@ -180,6 +186,7 @@ class Controller:
             return
         old_address = self.settings["satellite_address"]
         old_cameras = wl.camera_list(self.settings)
+        old_certs = wl.certs_dir(self.settings)
         self.settings.update(updates)           # make_services' closures hold this same dict
         new_address = self.settings["satellite_address"]
         self.notice = None
@@ -188,7 +195,13 @@ class Controller:
                 "satellite_address_" + self.settings["network"]]
         running = self.connected or self.service_states.get("receiver", {}).get("state") in ("found", "started")
         plan = wl.restart_plan(old_address, new_address, self.receiver_started_here(), running,
-                               cameras_changed=wl.camera_list(self.settings) != old_cameras)
+                               cameras_changed=wl.camera_list(self.settings) != old_cameras,
+                               certs_changed=wl.certs_dir(self.settings) != old_certs)
+        if wl.certs_dir(self.settings) != old_certs:
+            # the command line was built once: give the receiver process and the gRPC client the new folder
+            self.control.certs_dir = wl.certs_dir(self.settings)
+            if self.recv_svc.proc is not None:
+                self.recv_svc.proc.argv = self._receiver_argv()
         if not plan["regenerate_config"]:
             return
         if wl.camera_list(self.settings) != old_cameras:
@@ -259,13 +272,17 @@ class Controller:
         for w in self.previews:
             w.start()
 
+    def _receiver_argv(self) -> list:
+        port = wp.split_address(self.settings["receiver_address"])[1]
+        return wp.receiver_command(sys.executable, _HERE / "configs" / "receiver.window.local.json",
+                                   wl.certs_dir(self.settings), port)
+
     def make_services(self):
         s = self.settings
         py = sys.executable
         logs = _HERE / "logs"
         no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         host, port = wp.split_address(s["receiver_address"])
-        certs = wl.certs_dir(s)
         template, config_out = wp.resolve(s["receiver_config_template"]), _HERE / "configs" / "receiver.window.local.json"
 
         def write_config():
@@ -276,7 +293,7 @@ class Controller:
 
         local = host in wp.LOCAL_HOSTS
         recv_proc = wp.ManagedProcess(
-            "receiver", wp.receiver_command(py, config_out, certs, port), logs, logs / "receiver.log",
+            "receiver", self._receiver_argv(), logs, logs / "receiver.log",
             before_start=write_config, env=wp.receiver_env(bool(s["show_thalamus_window"])),
             creationflags=0 if s["show_thalamus_window"] else no_window) if (s["start_receiver"] and local) else None
         self.recv_svc = wp.Service("receiver", lambda: wp.port_open(host, port), recv_proc,
@@ -424,8 +441,19 @@ class Controller:
         """Worker: keep the clock server and receiver Thalamus up, connect, switch the camera on."""
         now = time.monotonic()
         step = None
-        states = {"clock": self.clock_svc.ensure(now), "receiver": self.recv_svc.ensure(now)}
+        # Certificates missing: do not start the receiver (it would fail with an unclear error) and do not
+        # try to connect; the message shows in the receiver row and the overall line, and a later poll
+        # carries on by itself once the files are there.  Only when this window would start or connect.
+        problem = None
+        if not self.control.connected and (self.recv_svc.enabled or self.recv_svc.probe()):
+            problem = wl.certs_problem(wl.certs_dir(self.settings))
+        states = {"clock": self.clock_svc.ensure(now),
+                  "receiver": ({"state": "error", "text": "receiver: " + problem, "error": problem}
+                               if problem else self.recv_svc.ensure(now))}
         self.service_states = states
+        if problem:
+            self.step = None
+            return {"error": problem}
         if any(st["state"] == "starting" for st in states.values()):
             step = " · ".join(st["text"] for st in states.values() if st["state"] == "starting")
         self.step = step
@@ -531,7 +559,7 @@ def _qt_widgets(*names):
 
 def build_settings_dialog(settings: dict, parent=None):
     """The Settings dialog (Qt only; all checks are in window_logic). dialog.values() -> dict with
-    network, address_cable, address_router, output_dir, serials (list)."""
+    network, address_cable, address_router, output_dir, serials (list), certs_dir (text)."""
     (QDialog, QVBoxLayout, QHBoxLayout, QRadioButton, QLineEdit, QPushButton, QLabel, QGroupBox,
      QDialogButtonBox, QFileDialog) = _qt_widgets(
         "QDialog", "QVBoxLayout", "QHBoxLayout", "QRadioButton", "QLineEdit", "QPushButton", "QLabel",
@@ -570,6 +598,21 @@ def build_settings_dialog(settings: dict, parent=None):
             fl.addWidget(self.folder, 1)
             fl.addWidget(browse)
             lay.addWidget(box2)
+            boxc = QGroupBox("Certificates folder")
+            cfl = QVBoxLayout(boxc)
+            crow = QHBoxLayout()
+            self.certs = QLineEdit(str(wl.certs_dir(settings)))     # shows the effective folder
+            self.certs.textChanged.connect(self.check)
+            cbrowse = QPushButton("Browse…")
+            cbrowse.clicked.connect(self.browse_certs)
+            crow.addWidget(self.certs, 1)
+            crow.addWidget(cbrowse)
+            cfl.addLayout(crow)
+            self.certs_warning = QLabel("")        # missing files: orange, does not block OK
+            self.certs_warning.setWordWrap(True)
+            self.certs_warning.setStyleSheet("color: #e08a00;")
+            cfl.addWidget(self.certs_warning)
+            lay.addWidget(boxc)
             box3 = QGroupBox("Cameras")
             cl = QVBoxLayout(box3)
             row3 = QHBoxLayout()
@@ -600,7 +643,8 @@ def build_settings_dialog(settings: dict, parent=None):
         def values(self) -> dict:
             return {"network": self.network(), "address_cable": self.addr["cable"].text().strip(),
                     "address_router": self.addr["router"].text().strip(), "output_dir": self.folder.text().strip(),
-                    "serials": wl.parse_serials(self.serials.text())}
+                    "serials": wl.parse_serials(self.serials.text()),
+                    "certs_dir": self.certs.text().strip()}
 
         def problems(self, create=False) -> list:
             out = []
@@ -613,15 +657,26 @@ def build_settings_dialog(settings: dict, parent=None):
             err = wl.validate_output_dir(self.folder.text(), create=create)
             if err:
                 out.append("Recordings folder: %s" % err)
+            err = wl.validate_certs_dir(self.certs.text())
+            if err:
+                out.append("Certificates folder: %s" % err)
             err = wl.validate_serials(self.serials.text())
             if err:
                 out.append("Camera serials: %s" % err)
             return out
 
+        def certs_warning_text(self) -> str:
+            """Missing certificate files in the typed folder (empty = the default folder); "" when fine or relative."""
+            text = self.certs.text().strip()
+            if wl.validate_certs_dir(text):
+                return ""
+            return wl.certs_problem(text or wl.DEFAULT_CERTS) or ""
+
         def check(self, *_):
             if not hasattr(self, "buttons"):   # signals fire while __init__ is still building the widgets
                 return
             errs = self.problems()
+            self.certs_warning.setText(self.certs_warning_text())
             self.error.setText("\n".join(errs))
             self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(not errs)
 
@@ -629,6 +684,11 @@ def build_settings_dialog(settings: dict, parent=None):
             d = QFileDialog.getExistingDirectory(self, "Recordings folder", self.folder.text())
             if d:
                 self.folder.setText(d)
+
+        def browse_certs(self):
+            d = QFileDialog.getExistingDirectory(self, "Certificates folder", self.certs.text())
+            if d:
+                self.certs.setText(d)
 
         def try_accept(self):
             errs = self.problems(create=True)   # creates the folder when missing
@@ -860,7 +920,8 @@ def build_window(ctrl: Controller, settings_path: Path):
 def save_and_apply(ctrl: Controller, values: dict) -> dict:
     """Save the changed keys in one atomic write, then apply them live. Returns the changed keys."""
     updates = wl.settings_updates(ctrl.settings, values["network"], values["address_cable"],
-                                  values["address_router"], values["output_dir"], values.get("serials"))
+                                  values["address_router"], values["output_dir"], values.get("serials"),
+                                  values.get("certs_dir"))
     if updates:
         warn = wl.update_settings(updates, ctrl.settings_path)
         if warn:

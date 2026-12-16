@@ -169,6 +169,7 @@ def interval_stats(times, gap_factor=2.0, max_list=20):
         "max_interval_ms": s[-1] * 1e3,
         "stdev_interval_ms": (statistics.pstdev(dts) * 1e3),
         "non_increasing_steps": sum(1 for d in dts if d <= 0),
+        "gap_factor": gap_factor,
         "gap_threshold_ms": gap_factor * med * 1e3,
         "gap_count": len(gaps),
         "first_gaps": [{"at_s": round(t - times[0], 4), "length_ms": round(dt * 1e3, 2)}
@@ -200,11 +201,33 @@ def offset_stats(times, remote_times):
     }
 
 
+RECEIVER_GAP_FACTOR = 2.0   # arrival times: jitter of the network is large, only clear gaps count
+SATELLITE_GAP_FACTOR = 1.5  # the camera's own times: one lost frame is a gap of 2.0x the median, which a
+                            # "> 2x" test can miss by a hair of jitter
+
+
+def late_arrivals(times, remote_times, rec, sat):
+    """Frames that arrived after a gap although the satellite's own times have no gap there. A gap that comes
+    from a lost frame shows in both clocks and is not counted."""
+    late, lost = rec.get("gap_threshold_ms", 0) / 1e3, sat.get("gap_threshold_ms", 0) / 1e3
+    return sum(1 for a, b, ra, rb in zip(times, times[1:], remote_times, remote_times[1:])
+               if b - a > late and rb - ra <= lost)
+
+
 def analyze(times, remote_times, expected_fps=None, info=None):
     rep = {"frames": len(times), "format": info or {}}
-    rep["receiver_time"] = interval_stats(times)
-    rep["satellite_time"] = interval_stats([r for r in remote_times if r]) if any(remote_times) \
-        else {"count": 0, "note": "remote_time is 0 in every record (no satellite timestamps)"}
+    rep["receiver_time"] = interval_stats(times, RECEIVER_GAP_FACTOR)
+    rep["satellite_time"] = interval_stats([r for r in remote_times if r], SATELLITE_GAP_FACTOR) \
+        if any(remote_times) else {"count": 0, "note": "remote_time is 0 in every record (no satellite timestamps)"}
+    # Lost frames come from the satellite's own times when every frame has one: a frame that arrives late
+    # over the network is a gap in the receiver times but is not lost.
+    sat, rec = rep["satellite_time"], rep["receiver_time"]
+    if times and all(remote_times) and "estimated_dropped_frames" in sat:
+        rep["lost_frames"], rep["lost_frames_source"] = sat["estimated_dropped_frames"], "satellite"
+        rep["late_arrivals"] = late_arrivals(times, remote_times, rec, sat)
+    else:
+        rep["lost_frames"], rep["lost_frames_source"] = rec.get("estimated_dropped_frames"), "receiver"
+        rep["late_arrivals"] = None
     rep["transfer_latency_proxy"] = offset_stats(times, remote_times)
     rt = rep["receiver_time"]
     if expected_fps and "duration_s" in rt and rt["duration_s"] > 0:
@@ -232,10 +255,20 @@ def format_text(rep, source):
               "  frame interval ms: mean %.2f  median %.2f  p99 %.2f  max %.2f  stdev %.2f" % (
                   s["mean_interval_ms"], s["median_interval_ms"], s["p99_interval_ms"],
                   s["max_interval_ms"], s["stdev_interval_ms"]),
-              "  gaps > 2x median (> %.1f ms): %d   estimated dropped frames: %d   non-increasing steps: %d" % (
-                  s["gap_threshold_ms"], s["gap_count"], s["estimated_dropped_frames"], s["non_increasing_steps"])]
+              "  gaps > %gx median (> %.1f ms): %d   estimated dropped frames: %d   non-increasing steps: %d" % (
+                  s.get("gap_factor", 2.0), s["gap_threshold_ms"], s["gap_count"], s["estimated_dropped_frames"],
+                  s["non_increasing_steps"])]
         for g in s["first_gaps"]:
             L.append("    gap at %.3f s: %.1f ms" % (g["at_s"], g["length_ms"]))
+    if rep.get("lost_frames") is not None:
+        L.append("")
+        if rep.get("lost_frames_source") == "satellite":
+            L.append("Lost frames: %d (from the satellite's own frame times)   late arrivals: %s "
+                     "(frames that came late over the network, not lost)" % (
+                         rep["lost_frames"], rep.get("late_arrivals")))
+        else:
+            L.append("Estimated dropped frames: %d (from arrival times; no satellite times in every frame, "
+                     "so late frames may be counted too)" % rep["lost_frames"])
     L.append("")
     L.append("Transfer latency proxy (time - remote_time)")
     t = rep["transfer_latency_proxy"]

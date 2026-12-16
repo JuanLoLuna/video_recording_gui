@@ -238,11 +238,12 @@ def cameras_from_serials(serials: list[str], prefix: str = DEFAULTS["satellite_n
 
 
 def settings_updates(current: dict, network: str, address_cable: str, address_router: str,
-                     output_dir: str, serials: Optional[list] = None) -> dict:
+                     output_dir: str, serials: Optional[list] = None, certs_dir: Optional[str] = None) -> dict:
     """Keys of the Settings dialog that differ from `current` (normalised settings), ready for
     update_settings. When any connection key changes, all four are included (satellite_address derived).
     `serials` (validated list) gives "cameras" (<satellite_node_prefix><i> nodes) and "serial" (= the first), only when the
-    cameras differ from camera_list(current)."""
+    cameras differ from camera_list(current). `certs_dir` (text of the dialog; None = not given) gives "certs_dir",
+    stored as "" when it is the default folder."""
     if network not in NETWORKS:
         raise ValueError("unknown network %r" % network)
     cable, router, folder = address_cable.strip(), address_router.strip(), output_dir.strip()
@@ -258,24 +259,28 @@ def settings_updates(current: dict, network: str, address_cable: str, address_ro
         if cams != camera_list(current):
             out["cameras"] = cams
             out["serial"] = cams[0]["serial"]
+    if certs_dir is not None:
+        stored = certs_setting_value(certs_dir)
+        if stored != (current.get("certs_dir") or ""):
+            out["certs_dir"] = stored
     return out
 
 
 def restart_plan(old_address: str, new_address: str, receiver_started_here: bool,
-                 receiver_running: bool = True, cameras_changed: bool = False) -> dict:
-    """What a change of satellite address or of the camera list needs.  Keys:
+                 receiver_running: bool = True, cameras_changed: bool = False, certs_changed: bool = False) -> dict:
+    """What a change of satellite address, of the camera list or of the certificates folder needs.  Keys:
     address_changed; regenerate_config (rewrite the receiver config, always when the address or the cameras
     changed); restart_receiver (receiver Thalamus was started by this window: stop it, start it with the new
     config, reconnect); warn_not_started_here (a receiver is running but was not started by this window: it
     keeps the old address until the user restarts it)."""
     addr = old_address != new_address
-    changed = addr or cameras_changed
+    changed = addr or cameras_changed or certs_changed
     return {"address_changed": addr, "regenerate_config": changed,
             "restart_receiver": changed and receiver_started_here,
             "warn_not_started_here": changed and not receiver_started_here and receiver_running}
 
 
-RESTART_WARNING = "receiver Thalamus was not started by this window: restart it to use the new satellite address or cameras"
+RESTART_WARNING = "receiver Thalamus was not started by this window: restart it to use the new satellite address, cameras or certificates folder"
 
 
 def clock_log_url(settings: dict) -> str:
@@ -284,6 +289,44 @@ def clock_log_url(settings: dict) -> str:
 
 def certs_dir(settings: dict) -> Path:
     return Path(settings["certs_dir"]) if settings.get("certs_dir") else DEFAULT_CERTS
+
+
+# Same names as receiver_service.CERT_FILES (a test keeps them equal; this module may not import thalamus).
+CERT_FILE_NAMES = ("ca.pem", "thalamus.internal.pem", "thalamus.internal-key.pem")
+
+
+def missing_certs(folder) -> Optional[list]:
+    """Names of the certificate files that are not in `folder`; None when the folder itself is not found."""
+    p = Path(folder)
+    if not p.is_dir():
+        return None
+    return [n for n in CERT_FILE_NAMES if not (p / n).is_file()]
+
+
+def certs_problem(folder) -> Optional[str]:
+    """None when all three files are in `folder`, else a plain message (folder not found / files missing)."""
+    missing = missing_certs(folder)
+    if missing is None:
+        return "Certificates folder not found: %s. Choose the right folder in Settings." % folder
+    if missing:
+        return ("Certificates missing in %s: %s. Copy them there, or choose the right folder in Settings."
+                % (folder, ", ".join(missing)))
+    return None
+
+
+def validate_certs_dir(text: str) -> Optional[str]:
+    """Error text (blocks OK) when the typed certificates folder is a relative path; "" = the default folder.
+    Missing files are only a warning: see certs_problem."""
+    t = (text or "").strip()
+    if t and not os.path.isabs(t):
+        return "give the full path (e.g. C:/thalamus/certs)"
+    return None
+
+
+def certs_setting_value(text: str) -> str:
+    """What to store for the typed folder: "" for empty or the default folder, else the trimmed text."""
+    t = (text or "").strip()
+    return "" if not t or Path(t) == DEFAULT_CERTS else t
 
 
 # ---------------------------------------------------------------- clock log tail

@@ -150,8 +150,14 @@ start from a service or before login. Then tick Running on `cam1` by hand (see "
 Optional: `--node sat_cam1` (default), `--out DIR` (default: next to the recording). It needs only
 Python 3.8 or newer, no Thalamus install, and writes `report.txt` and `report.json`. It reports frame count,
 duration, frame interval (mean, median, 99th percentile) on both clocks, gaps longer than twice the
-median interval (count and first 20), estimated dropped frames, and drift and jitter of
-`time - remote_time`. The two clocks (receiving laptop and satellite) are unrelated, so that difference is
+median interval on the receiver clock (count and first 20; gaps longer than 1.5 times the median on the
+satellite clock, because one lost frame is a gap of 2.0 times), and drift and jitter of
+`time - remote_time`. **Lost versus late frames:** when every frame has a satellite time (`remote_time`) the
+report's `lost_frames` (`lost_frames_source` "satellite") counts the gaps in those times, which is what really
+went missing; `late_arrivals` counts the frames that came late over the network but were not lost,
+and never make the verdict "problems". Without satellite times in every frame, `lost_frames` falls back to the
+arrival times (`lost_frames_source` "receiver", `late_arrivals` null; the text says "from arrival times"). The
+manifest's `stream_check` blocks carry `dropped_frames` (= `lost_frames`), `late_arrivals` and `lost_frames_source`. The two clocks (receiving laptop and satellite) are unrelated, so that difference is
 not a true latency; only its drift and scatter are meaningful. Tests: `python -m unittest tests.test_satellite_stream_check`.
 
 ## Storing the incoming video: receiver_service.py
@@ -242,7 +248,12 @@ It does not touch recording (a separate stream subscription).
 
 **Settings…** (button next to Record; greyed out while recording): choose **Cable** or **Router (Wi-Fi)**, each with its own
 satellite address (the satellite camera computer window shows the satellite's addresses), and the **recordings folder**
-(Browse…; created if missing, checked writable). OK applies at once: the next recording goes to the new folder; a new
+(Browse…; created if missing, checked writable) and the **certificates folder** (Browse…; shows `satellite\certs` when
+the setting is empty; saving that default stores nothing). Missing files of `ca.pem`, `thalamus.internal.pem`,
+`thalamus.internal-key.pem` show as an orange warning and do not block OK; a relative path does. While files are
+missing the window does not start the receiver: the Receiver row and the status line name the missing files (or the
+missing folder) in red, and it starts by itself once they are there. A changed certificates folder restarts a receiver
+started by this window, like a new address. OK applies at once: the next recording goes to the new folder; a new
 address switches the clock log and restarts the receiver Thalamus if this window started it (if it was already running,
 an orange line says to restart it). The status line shows "network: cable" or "network: router".
 Everything is saved in `satellite/configs/window.local.json` (git-ignored); other keys (serial, fps…) stay file-only and
