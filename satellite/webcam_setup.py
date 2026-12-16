@@ -37,7 +37,8 @@ DEFAULT_NAME = "HD Pro Webcam C920"
 # Fixed exposure: the C920 runs at 30.0 frames/s fixed, 29.93 on automatic.  Order matters:
 # auto_exposure (1 = manual, 3 = automatic) before exposure_time_absolute (0.1 ms; the C920 rounds down to 3, 5, 9, 19,
 # 39, 78, 156, 312).  Same as camera_pc_logic.webcam_controls() with the default settings.
-DEFAULT_CONTROLS = {"exposure_dynamic_framerate": 0, "auto_exposure": 1, "exposure_time_absolute": 312, "gain": 128}
+DEFAULT_CONTROLS = {"exposure_dynamic_framerate": 0, "auto_exposure": 1, "exposure_time_absolute": 312, "gain": 128,
+                    "sharpness": 128}         # sharpness below 128 loses frames (2 every 2.73 s)
 V4L2_CTL = "/usr/bin/v4l2-ctl"
 
 

@@ -91,7 +91,7 @@ class ExposureDialogTest(unittest.TestCase):
         self.assertEqual(d.exposure_combo.itemText(0), "31.2 ms (default)")
         self.assertEqual(d.exposure_combo.count(), len(cl.EXPOSURE_STEPS))
         self.assertTrue(d.exposure_combo.isEnabled() and d.gain_slider.isEnabled())
-        self.assertEqual(d.exposure_status.text(), "Exposure mode: fixed, 31.2 ms, gain 128")
+        self.assertEqual(d.exposure_status.text(), "Exposure mode: fixed, 31.2 ms, gain 128, sharpness 128")
 
     def test_group_hidden_without_webcam_nodes(self):
         self.ctrl.sat_cfg = {"nodes": [{"name": "thorcam1", "type": "THORCAM"}]}
@@ -113,6 +113,31 @@ class ExposureDialogTest(unittest.TestCase):
         self.assertEqual(d.exposure(), cl.DEFAULT_EXPOSURE)
         self.assertTrue(d.exposure_combo.isEnabled() and d.gain_slider.isEnabled())
 
+    def test_sharpness_live_warning_cancel_and_saved(self):
+        d = self.win.make_settings_dialog()
+        self.assertEqual((d.sharp_slider.value(), d.sharp_spin.value()), (128, 128))
+        self.assertEqual(d.sharp_warning.text(), "")
+        d.sharp_spin.setValue(64)
+        self.assertEqual(d.sharp_slider.value(), 64)
+        self.assertIn("lose frames", d.sharp_warning.text())
+        self.flush(d)
+        self.assertEqual([c[-1] for c in self.exposure_calls()], ["sharpness=64"] * 2)
+        d.reject()                                                   # Cancel: the old value again
+        self.ctrl._drain()
+        self.assertEqual([c[-1] for c in self.exposure_calls()[-2:]], ["sharpness=128"] * 2)
+        d = self.win.make_settings_dialog()
+        d.sharp_slider.setValue(160)
+        d.auto_btn.click()                                           # sharpness also counts with automatic exposure
+        self.assertTrue(d.sharp_slider.isEnabled() and d.sharp_spin.isEnabled())
+        d.accept()
+        self.assertEqual(self.exposure_calls()[-1][-4:], ["-c", "auto_exposure=3", "-c", "sharpness=160"])
+        self.ctrl.apply_settings(d.cable.text(), d.router.text(), True, True, d.exposure())
+        self.assertEqual(json.loads(self.ctrl.settings_path.read_text())["webcam_exposure"]["sharpness"], 160)
+        d = self.win.make_settings_dialog()                          # reopened: the saved value
+        self.assertEqual(d.sharp_spin.value(), 160)
+        d.fixed_btn.click()
+        self.assertEqual(d.exposure(), cl.DEFAULT_EXPOSURE)
+
     def test_changes_are_debounced_and_applied_live(self):
         d = self.win.make_settings_dialog()
         for g in (10, 20, 30):
@@ -124,17 +149,17 @@ class ExposureDialogTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)                              # one run, both webcams
         self.assertEqual([c[2] for c in calls], ["/dev/video0", "/dev/video2"])
         self.assertEqual(calls[0][3:], ["-c", "exposure_dynamic_framerate=0", "-c", "auto_exposure=1",
-                                        "-c", "exposure_time_absolute=312", "-c", "gain=30"])
+                                        "-c", "exposure_time_absolute=312", "-c", "gain=30", "-c", "sharpness=128"])
         self.assertEqual(self.settings["webcam_exposure"], cl.DEFAULT_EXPOSURE)   # not saved before OK
 
     def test_cancel_applies_the_previous_values_again(self):
         d = self.win.make_settings_dialog()
         d.auto_btn.click()
         self.flush(d)
-        self.assertEqual(self.exposure_calls()[-1][-2:], ["-c", "auto_exposure=3"])
+        self.assertEqual(self.exposure_calls()[-1][-4:], ["-c", "auto_exposure=3", "-c", "sharpness=128"])
         d.reject()
         self.ctrl._drain()
-        self.assertEqual(self.exposure_calls()[-1][4:][-2:], ["-c", "gain=128"])
+        self.assertEqual(self.exposure_calls()[-1][4:][-4:], ["-c", "gain=128", "-c", "sharpness=128"])
         self.assertIn("auto_exposure=1", " ".join(self.exposure_calls()[-1]))
         self.assertEqual(self.settings["webcam_exposure"], cl.DEFAULT_EXPOSURE)
         self.assertFalse(self.ctrl.settings_path.exists())
@@ -157,7 +182,8 @@ class ExposureDialogTest(unittest.TestCase):
                                  d.use_router.isChecked(), d.exposure())
         self.assertEqual(restarts, [])                               # only exposure changed: logger not restarted
         saved = json.loads(self.ctrl.settings_path.read_text())
-        self.assertEqual(saved["webcam_exposure"], {"mode": "fixed", "exposure_time_absolute": 156, "gain": 128})
+        self.assertEqual(saved["webcam_exposure"], {"mode": "fixed", "exposure_time_absolute": 156, "gain": 128,
+                                                    "sharpness": 128})
 
     def test_changed_address_still_restarts_the_logger(self):
         restarts = []

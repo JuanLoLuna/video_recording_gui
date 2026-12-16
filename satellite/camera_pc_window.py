@@ -11,7 +11,7 @@ node on (setting camera_nodes; [] = every THORCAM, WEBCAM or FFMPEG node in the 
 satellite_config, default configs/satellite_webcam.json = webcam1 and webcam2, the two Logitech C920 USB webcams;
 configs/satellite_thorcam.json = the old Thorlabs cameras; one "Cameras: on/off" button for all), retrying until the nodes exist (when this window starts the Thalamus and the config has WEBCAM nodes, it first
 resolves the serials in the config to /dev/videoN, writes configs/satellite_webcam.local.json, sets the v4l2 controls
-of setting webcam_controls plus the exposure (setting webcam_exposure: fixed 31.2 ms / gain 128 by default, or automatic;
+of setting webcam_controls plus the exposure (setting webcam_exposure: fixed 31.2 ms / gain 128 by default, or automatic; sharpness 128;
 cl.webcam_controls() builds the list) on each webcam found (satellite/webcam_setup.py) and starts Thalamus with that file; a
 webcam that is not plugged in shows red with its serial and the other one still starts), (c) start satellite/clock_logger.py unless
 something already answers on localhost:clock_log_port.  Status is polled every ~3 s: Thalamus, camera node,
@@ -500,7 +500,7 @@ def build_window(ctrl: Controller):
 
     class SettingsDialog(q.QDialog):
         """Connections to the laptop's clock: each one on/off with its laptop address (kept when off); and, when the
-        config has WEBCAM nodes, the webcam exposure (applied live through ctrl, undone by Cancel)."""
+        config has WEBCAM nodes, the webcam exposure and sharpness (applied live through ctrl, undone by Cancel)."""
         APPLY_DELAY_MS = 300
 
         def __init__(self, parent, s):
@@ -547,15 +547,20 @@ def build_window(ctrl: Controller):
             self.check()
 
         def _build_exposure(self, v):
-            box = q.QGroupBox("Webcam exposure")
+            box = q.QGroupBox("Webcam exposure and sharpness")
             grid = q.QGridLayout(box)
             self.exposure_combo = q.QComboBox()
             for step in cl.EXPOSURE_STEPS:
                 self.exposure_combo.addItem(cl.exposure_label(step), step)
             self.gain_slider = q.QSlider(q.Qt.Orientation.Horizontal)
             self.gain_spin = q.QSpinBox()
+            self.sharp_slider = q.QSlider(q.Qt.Orientation.Horizontal)
+            self.sharp_spin = q.QSpinBox()
             for w in (self.gain_slider, self.gain_spin):
                 w.setRange(*cl.GAIN_RANGE)
+            for w in (self.sharp_slider, self.sharp_spin):
+                w.setRange(*cl.SHARPNESS_RANGE)
+                w.setValue(self.exposure_start["sharpness"])
             self.exposure_combo.setCurrentIndex(
                 max(0, self.exposure_combo.findData(self.exposure_start["exposure_time_absolute"])))
             self.gain_slider.setValue(self.exposure_start["gain"])
@@ -565,15 +570,23 @@ def build_window(ctrl: Controller):
             grid.addWidget(q.QLabel("Gain"), 1, 0)
             grid.addWidget(self.gain_slider, 1, 1)
             grid.addWidget(self.gain_spin, 1, 2)
-            self.auto_btn = q.QPushButton("Use automatic")
-            self.fixed_btn = q.QPushButton("Back to fixed (%g ms, gain %d)" % (
-                cl.DEFAULT_EXPOSURE["exposure_time_absolute"] / 10, cl.DEFAULT_EXPOSURE["gain"]))
+            grid.addWidget(q.QLabel("Sharpness"), 2, 0)
+            grid.addWidget(self.sharp_slider, 2, 1)
+            grid.addWidget(self.sharp_spin, 2, 2)
+            self.sharp_warning = q.QLabel("")         # one line, always there: the dialog does not jump
+            self.sharp_warning.setStyleSheet("color: #e65100;")
+            grid.addWidget(self.sharp_warning, 3, 0, 1, 3)
+            self.auto_btn = q.QPushButton("Use automatic exposure")
+            self.fixed_btn = q.QPushButton("Back to defaults")
+            self.fixed_btn.setToolTip("Fixed exposure %g ms, gain %d, sharpness %d" % (
+                cl.DEFAULT_EXPOSURE["exposure_time_absolute"] / 10, cl.DEFAULT_EXPOSURE["gain"],
+                cl.DEFAULT_EXPOSURE["sharpness"]))
             btns = q.QHBoxLayout()
             btns.addWidget(self.auto_btn)
             btns.addWidget(self.fixed_btn)
-            grid.addLayout(btns, 2, 0, 1, 3)
+            grid.addLayout(btns, 4, 0, 1, 3)
             self.exposure_status = q.QLabel("")
-            grid.addWidget(self.exposure_status, 3, 0, 1, 3)
+            grid.addWidget(self.exposure_status, 5, 0, 1, 3)
             grid.setColumnStretch(1, 1)
             v.addWidget(box)
             hint = q.QLabel("Automatic exposure runs slightly below 30 frames/s (29.93); fixed 31.2 ms runs at 30.0.")
@@ -588,6 +601,9 @@ def build_window(ctrl: Controller):
             self.gain_slider.valueChanged.connect(self.gain_spin.setValue)
             self.gain_spin.valueChanged.connect(self.gain_slider.setValue)
             self.gain_slider.valueChanged.connect(self.exposure_changed)
+            self.sharp_slider.valueChanged.connect(self.sharp_spin.setValue)
+            self.sharp_spin.valueChanged.connect(self.sharp_slider.setValue)
+            self.sharp_slider.valueChanged.connect(self.exposure_changed)
             self.auto_btn.clicked.connect(lambda: self.set_exposure_mode("auto"))
             self.fixed_btn.clicked.connect(self.back_to_fixed)
             self.show_exposure_mode()
@@ -597,7 +613,7 @@ def build_window(ctrl: Controller):
             if not self.has_exposure:
                 return dict(self.exposure_start)
             return {"mode": self.exposure_mode, "exposure_time_absolute": int(self.exposure_combo.currentData()),
-                    "gain": int(self.gain_slider.value())}
+                    "gain": int(self.gain_slider.value()), "sharpness": int(self.sharp_slider.value())}
 
         def show_exposure_mode(self):
             auto = self.exposure_mode == "auto"
@@ -605,6 +621,7 @@ def build_window(ctrl: Controller):
                 w.setEnabled(not auto)
             self.auto_btn.setEnabled(not auto)
             self.exposure_status.setText(cl.exposure_status(self.exposure()))
+            self.sharp_warning.setText(cl.sharpness_warning(self.exposure()["sharpness"]))
 
         def set_exposure_mode(self, mode):
             self.exposure_mode = mode
@@ -614,6 +631,7 @@ def build_window(ctrl: Controller):
             self.exposure_mode = "fixed"
             self.exposure_combo.setCurrentIndex(self.exposure_combo.findData(cl.DEFAULT_EXPOSURE["exposure_time_absolute"]))
             self.gain_slider.setValue(cl.DEFAULT_EXPOSURE["gain"])
+            self.sharp_slider.setValue(cl.DEFAULT_EXPOSURE["sharpness"])
             self.exposure_changed()      # (also when the values were already the default: the mode changed)
 
         def exposure_changed(self, *_):

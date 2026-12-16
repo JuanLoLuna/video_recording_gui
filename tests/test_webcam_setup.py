@@ -166,11 +166,11 @@ class DefaultControlsTests(unittest.TestCase):
     def test_default_is_fixed_exposure_in_the_right_order(self):
         self.assertEqual(list(ws.DEFAULT_CONTROLS.items()),
                          [("exposure_dynamic_framerate", 0), ("auto_exposure", 1),
-                          ("exposure_time_absolute", 312), ("gain", 128)])
+                          ("exposure_time_absolute", 312), ("gain", 128), ("sharpness", 128)])
         r = Runner()
         ws.apply_controls("/dev/video0", ws.DEFAULT_CONTROLS, r)
         self.assertEqual(r.calls[0][3:], ["-c", "exposure_dynamic_framerate=0", "-c", "auto_exposure=1",
-                                          "-c", "exposure_time_absolute=312", "-c", "gain=128"])
+                                          "-c", "exposure_time_absolute=312", "-c", "gain=128", "-c", "sharpness=128"])
 
 
 class ApplyToWebcamsTests(Base):
