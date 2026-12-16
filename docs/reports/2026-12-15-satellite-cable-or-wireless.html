@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>*, *::before, *::after { margin:0; padding:0; box-sizing:border-box; }</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;700;800&family=Public+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<title>Satellite video: cable or wireless</title>
+
+<style>
+  :root {
+    --paper: #eef1ee;
+    --paper-raised: #f6f8f5;
+    --ink: #1a231f;
+    --ink-soft: #4c5750;
+    --ink-faint: #7c8880;
+    --rule: #ccd4cd;
+    --rule-soft: #dde3dc;
+    --accent: #1f5c6b;
+    --accent-soft: #dceaec;
+    --accent-ink: #0f3540;
+    --good: #3e7d5c;
+    --good-soft: #e1ede5;
+    --warn: #a8631a;
+    --warn-soft: #f3e6d5;
+    --bad: #a63a2c;
+    --bad-soft: #f4e0dc;
+    --shadow: 0 1px 2px rgba(26,35,31,0.06), 0 8px 24px -12px rgba(26,35,31,0.18);
+    --grid-line: rgba(31,92,107,0.08);
+
+    --font-display: "Big Shoulders Display", "Arial Narrow", sans-serif;
+    --font-body: "Public Sans", -apple-system, "Segoe UI", sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper: #12181a;
+      --paper-raised: #182121;
+      --ink: #e7ece7;
+      --ink-soft: #aab5ac;
+      --ink-faint: #71807a;
+      --rule: #2c3937;
+      --rule-soft: #23302e;
+      --accent: #5db3c4;
+      --accent-soft: #1c3438;
+      --accent-ink: #bfe6ee;
+      --good: #6bbf93;
+      --good-soft: #1d3227;
+      --warn: #d99a4e;
+      --warn-soft: #382a17;
+      --bad: #e0796a;
+      --bad-soft: #3a221e;
+      --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 8px 24px -12px rgba(0,0,0,0.5);
+      --grid-line: rgba(93,179,196,0.10);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --paper: #12181a;
+    --paper-raised: #182121;
+    --ink: #e7ece7;
+    --ink-soft: #aab5ac;
+    --ink-faint: #71807a;
+    --rule: #2c3937;
+    --rule-soft: #23302e;
+    --accent: #5db3c4;
+    --accent-soft: #1c3438;
+    --accent-ink: #bfe6ee;
+    --good: #6bbf93;
+    --good-soft: #1d3227;
+    --warn: #d99a4e;
+    --warn-soft: #382a17;
+    --bad: #e0796a;
+    --bad-soft: #3a221e;
+    --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 8px 24px -12px rgba(0,0,0,0.5);
+    --grid-line: rgba(93,179,196,0.10);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-body);
+    font-size: 16px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: var(--accent); color: var(--paper); }
+  a { color: var(--accent); }
+  a:focus-visible, button:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .page {
+    max-width: 920px;
+    margin: 0 auto;
+    padding: clamp(28px, 5vw, 64px) clamp(18px, 5vw, 40px) 96px;
+  }
+
+  /* ---------- header ---------- */
+  .masthead {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-bottom: 28px;
+    margin-bottom: 40px;
+    border-bottom: 3px solid var(--ink);
+    background-image:
+      linear-gradient(var(--grid-line) 1px, transparent 1px);
+    background-size: 100% 8px;
+    background-position: 0 100%;
+    background-repeat: repeat-x;
+    padding-top: 4px;
+  }
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  h1.title {
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: clamp(38px, 6.4vw, 60px);
+    line-height: 0.96;
+    letter-spacing: 0.002em;
+    margin: 0;
+    text-wrap: balance;
+    text-transform: uppercase;
+  }
+  .dek {
+    font-size: 17px;
+    color: var(--ink-soft);
+    max-width: 62ch;
+    margin: 2px 0 0;
+  }
+  .meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 22px;
+    margin-top: 10px;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--ink-faint);
+  }
+  .meta-row b { color: var(--ink-soft); font-weight: 600; }
+
+  /* ---------- prose sections ---------- */
+  section { margin-bottom: 56px; }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .section-num {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--accent);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+  h2 {
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: clamp(24px, 3.6vw, 32px);
+    text-transform: uppercase;
+    letter-spacing: 0.005em;
+    margin: 0;
+    text-wrap: balance;
+  }
+  h3 {
+    font-family: var(--font-body);
+    font-weight: 700;
+    font-size: 18px;
+    margin: 28px 0 10px;
+    color: var(--ink);
+  }
+  .prose { max-width: 68ch; }
+  .prose p { margin: 0 0 14px; }
+  .prose ul, .prose ol { margin: 0 0 14px; padding-left: 22px; }
+  .prose li { margin-bottom: 6px; }
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    padding: 0.1em 0.4em;
+    border-radius: 3px;
+  }
+
+  /* ---------- scoreboard ---------- */
+  .scoreboard {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+    margin-top: 8px;
+  }
+  @media (max-width: 720px) { .scoreboard { grid-template-columns: 1fr; } }
+  .score-card {
+    background: var(--paper-raised);
+    border: 1px solid var(--rule);
+    border-top: 3px solid var(--accent);
+    border-radius: 3px;
+    padding: 18px 18px 16px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .score-label {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+  }
+  .score-value {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-size: 27px;
+    letter-spacing: -0.01em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+  .score-sub { font-size: 13px; color: var(--ink-soft); }
+
+  /* ---------- verdict pill ---------- */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    padding: 3px 9px 3px 8px;
+    border-radius: 100px;
+    width: fit-content;
+  }
+  .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .pill.good { background: var(--good-soft); color: var(--good); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad  { background: var(--bad-soft);  color: var(--bad); }
+
+  /* ---------- readout card (per-leg results) ---------- */
+  .readout {
+    background: var(--paper-raised);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    box-shadow: var(--shadow);
+    margin-bottom: 22px;
+    overflow: hidden;
+  }
+  .readout-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 18px 22px;
+    border-bottom: 1px solid var(--rule-soft);
+    background-image: linear-gradient(var(--grid-line) 1px, transparent 1px);
+    background-size: 100% 10px;
+  }
+  .readout-title { font-weight: 700; font-size: 16.5px; }
+  .readout-title .path { color: var(--ink-faint); font-weight: 500; }
+  .readout-body {
+    padding: 20px 22px 22px;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 22px 32px;
+  }
+  @media (max-width: 640px) { .readout-body { grid-template-columns: 1fr; } }
+  .headline-stat .num {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-size: 40px;
+    letter-spacing: -0.015em;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    color: var(--accent-ink);
+  }
+  .headline-stat .num small { font-size: 0.4em; color: var(--ink-faint); font-weight: 500; margin-left: 4px; }
+  .headline-stat .cap { font-size: 12.5px; color: var(--ink-faint); margin-top: 6px; max-width: 22ch; }
+
+  .stat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 14px 20px;
+  }
+  .stat { display: flex; flex-direction: column; gap: 2px; }
+  .stat dt {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+  }
+  .stat dd {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+
+  /* run-history table */
+  .runs {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--font-mono);
+    font-size: 13px;
+  }
+  .runs-wrap { overflow-x: auto; border-top: 1px solid var(--rule-soft); }
+  .runs th, .runs td {
+    text-align: left;
+    padding: 9px 22px 9px 0;
+    white-space: nowrap;
+  }
+  .runs th:first-child, .runs td:first-child { padding-left: 22px; }
+  .runs thead th {
+    font-size: 10.5px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    font-weight: 600;
+    border-bottom: 1px solid var(--rule-soft);
+  }
+  .runs tbody td { border-bottom: 1px solid var(--rule-soft); color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+  .runs tbody tr:last-child td { border-bottom: none; font-weight: 600; color: var(--ink); }
+  .runs td.num { font-variant-numeric: tabular-nums; }
+
+  /* ---------- bug stories ---------- */
+  .bug {
+    border-left: 3px solid var(--bad);
+    background: var(--paper-raised);
+    border-radius: 0 4px 4px 0;
+    padding: 16px 20px;
+    margin-bottom: 14px;
+    box-shadow: var(--shadow);
+  }
+  .bug-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .bug-num { font-family: var(--font-mono); color: var(--bad); font-weight: 600; font-size: 13px; }
+  .bug-title { font-weight: 700; font-size: 15.5px; }
+  .bug dl { margin: 10px 0 0; display: grid; grid-template-columns: max-content 1fr; gap: 5px 14px; }
+  .bug dt {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    padding-top: 2px;
+  }
+  .bug dd { margin: 0; font-size: 14px; color: var(--ink-soft); }
+  .bug .arrow { font-family: var(--font-mono); color: var(--bad); }
+  .bug .fixed { color: var(--good); font-weight: 600; }
+
+  /* ---------- open items ---------- */
+  .open-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+  @media (max-width: 680px) { .open-grid { grid-template-columns: 1fr; } }
+  .open-card {
+    background: var(--paper-raised);
+    border: 1px solid var(--rule);
+    border-top: 3px solid var(--warn);
+    border-radius: 3px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+  }
+  .open-card h4 { margin: 0 0 6px; font-size: 15px; font-weight: 700; }
+  .open-card p { margin: 0; font-size: 13.5px; color: var(--ink-soft); }
+
+  /* ---------- closing ---------- */
+  .closing {
+    background: var(--accent-soft);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    padding: 24px 26px;
+  }
+  .closing h2 { color: var(--accent-ink); }
+  .closing .prose { color: var(--ink); }
+
+  footer {
+    margin-top: 64px;
+    padding-top: 20px;
+    border-top: 1px solid var(--rule);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--ink-faint);
+  }
+
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+
+  /* ---------- delay chart (this report) ---------- */
+  :root { --s1:#257de0; --s2:#f47230; --s3:#00b894; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --s1:#338ced; --s2:#e76624; --s3:#00a888; } }
+  :root[data-theme="dark"] { --s1:#338ced; --s2:#e76624; --s3:#00a888; }
+  .chart { background: var(--paper-raised); border: 1px solid var(--rule); border-radius: 4px; padding: 16px 16px 12px; margin: 18px 0 22px; }
+  .chart svg { width: 100%; height: auto; display: block; }
+  .chart .g { stroke: var(--rule-soft); stroke-width: 1; } .chart .xh { stroke: var(--ink-faint); stroke-width: 1; }
+  .chart .t { fill: var(--ink-faint); font-family: var(--font-mono); font-size: 12px; }
+  .chart .lb { fill: var(--ink); font-family: var(--font-body); font-size: 13px; font-weight: 600; }
+  .chart .ln { fill: none; stroke-width: 2; stroke-linejoin: round; }
+  .chart .s1 { stroke: var(--s1); } .chart .s2 { stroke: var(--s2); } .chart .s3 { stroke: var(--s3); }
+  .chart .key { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 13px; color: var(--ink-soft); margin-bottom: 8px; }
+  .chart .key i { display: inline-block; width: 18px; height: 0; border-top: 2px solid; margin-right: 6px; vertical-align: middle; }
+  .chart .tip { font-family: var(--font-mono); font-size: 12px; color: var(--ink-soft); margin-top: 6px; }
+  .table-card { background: var(--paper-raised); border: 1px solid var(--rule); border-radius: 4px; margin: 14px 0 22px; }
+  .table-card .runs-wrap { border-top: 0; }
+  .table-card .runs tbody tr:last-child td { font-weight: 400; color: inherit; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="masthead">
+    <span class="eyebrow">Engineering validation report</span>
+    <h1 class="title">Satellite video: cable or&nbsp;wireless</h1>
+    <p class="dek">Two webcams on the satellite computer send video to the recording laptop. This report gives the limits of each connection (cable, router 5&nbsp;GHz, router 2.4&nbsp;GHz) and says which one to use in the experiments.</p>
+    <div class="meta-row">
+      <span><b>Task</b> Satellite video acquisition #5, to-do item 3</span>
+      <span><b>Repo</b> github.com/JuanLoLuna/video_recording_gui &middot; branch <code>workstream/satellite-video-acquisition</code></span>
+      <span><b>Period</b> 2026-12-14 to 2026-12-15</span>
+      <span><b>Bench only</b> test laptop, no patient</span>
+    </div>
+  </header>
+
+  <section id="summary">
+    <div class="section-head"><span class="section-num">00</span><h2>Recommendation</h2></div>
+    <div class="prose">
+      <p><b>Use the cable.</b> Keep the router at 5&nbsp;GHz as the backup, and avoid 2.4&nbsp;GHz. None of the three connections showed any sign of losing frames, so the choice is about delay. In 10.5 hours of cable recordings, the latest frame arrived after 73&nbsp;ms. On 2.4&nbsp;GHz, frames took up to 272&nbsp;ms within 19&nbsp;minutes.</p>
+      <p>The frames that do go missing are lost by the webcams themselves, before the network. That loss is the same on every connection and is the main limit of the system today.</p>
+    </div>
+    <div class="scoreboard">
+      <div class="score-card">
+        <span class="score-label">Cable</span>
+        <span class="score-value">20<small> ms p95</small></span>
+        <span class="score-sub">Latest frame 56 ms &middot; clock sync &plusmn;0.48 ms &middot; 92.6 min</span>
+        <span class="pill good">Use this</span>
+      </div>
+      <div class="score-card">
+        <span class="score-label">Router 5 GHz</span>
+        <span class="score-value">30<small> ms p95</small></span>
+        <span class="score-sub">Latest frame 113 ms &middot; clock sync &plusmn;0.79 ms &middot; 13.8 min</span>
+        <span class="pill warn">Backup</span>
+      </div>
+      <div class="score-card">
+        <span class="score-label">Router 2.4 GHz</span>
+        <span class="score-value">36<small> ms p95</small></span>
+        <span class="score-sub">Latest frame 272 ms &middot; clock sync &plusmn;0.93 ms &middot; 18.5 min</span>
+        <span class="pill bad">Avoid</span>
+      </div>
+    </div>
+    <div class="prose"><p style="margin-top:14px"><b>p95</b> means that 95&nbsp;% of the frames arrived within that delay. Each card shows the slower of the two webcams.</p></div>
+  </section>
+
+  <section id="links">
+    <div class="section-head"><span class="section-num">01</span><h2>The three connections</h2></div>
+    <div class="prose">
+      <p>Juan ran these on 2026-12-15 with the full laptop rig recording at the same time: two FLIR cameras, sound, the heartbeat (the timing pulse that also flashes an LED) and the satellite video from two Logitech C920 webcams at 1280&times;720. Everything was in its usual position.</p>
+    </div>
+    <div class="table-card"><div class="runs-wrap"><table class="runs">
+      <thead><tr><th>Connection</th><th>Length</th><th>Delay p50 / p95 / p99</th><th>Latest frame</th><th>Over 100 ms late</th><th>Clock sync</th><th>CPU p50/p95</th></tr></thead>
+      <tbody>
+        <tr><td>Cable</td><td>92.6 min</td><td>15 / 20 / 23 ms</td><td>56 ms</td><td>0 of 325,398</td><td>&plusmn;0.48 ms</td><td>28 / 42 %</td></tr>
+        <tr><td>Router 5 GHz</td><td>13.8 min</td><td>16 / 30 / 42 ms</td><td>113 ms</td><td>1 of 48,626</td><td>&plusmn;0.79 ms</td><td>31 / 46 %</td></tr>
+        <tr><td>Router 2.4 GHz</td><td>18.5 min</td><td>17 / 36 / 60 ms</td><td>272 ms</td><td>199 of 65,132</td><td>&plusmn;0.93 ms</td><td>not logged</td></tr>
+      </tbody></table></div></div>
+
+    <h3>How many frames arrive late</h3>
+    <div class="chart">
+      <div class="key"><span><i style="border-color:var(--s1)"></i>Cable</span><span><i style="border-color:var(--s3)"></i>Router 5 GHz</span><span><i style="border-color:var(--s2)"></i>Router 2.4 GHz</span><span>Share of frames that arrive later than the delay below (both webcams)</span></div>
+      <svg viewBox="0 0 840 330" role="img" aria-label="Share of frames arriving later than a given delay, per link" id="tail">
+<line class="g" x1="72" x2="816" y1="16.0" y2="16.0"/><text class="t" x="64" y="20.0" text-anchor="end">100 %</text>
+<line class="g" x1="72" x2="816" y1="61.0" y2="61.0"/><text class="t" x="64" y="65.0" text-anchor="end">10 %</text>
+<line class="g" x1="72" x2="816" y1="106.0" y2="106.0"/><text class="t" x="64" y="110.0" text-anchor="end">1 %</text>
+<line class="g" x1="72" x2="816" y1="151.0" y2="151.0"/><text class="t" x="64" y="155.0" text-anchor="end">0.1 %</text>
+<line class="g" x1="72" x2="816" y1="196.0" y2="196.0"/><text class="t" x="64" y="200.0" text-anchor="end">0.01 %</text>
+<line class="g" x1="72" x2="816" y1="241.0" y2="241.0"/><text class="t" x="64" y="245.0" text-anchor="end">0.001 %</text>
+<line class="g" x1="72" x2="816" y1="286.0" y2="286.0"/><text class="t" x="64" y="290.0" text-anchor="end">0.0001 %</text>
+<text class="t" x="72.0" y="306" text-anchor="middle">0</text>
+<text class="t" x="196.0" y="306" text-anchor="middle">50</text>
+<text class="t" x="320.0" y="306" text-anchor="middle">100</text>
+<text class="t" x="444.0" y="306" text-anchor="middle">150</text>
+<text class="t" x="568.0" y="306" text-anchor="middle">200</text>
+<text class="t" x="692.0" y="306" text-anchor="middle">250</text>
+<text class="t" x="816.0" y="306" text-anchor="middle">300</text>
+<text class="t" x="444" y="324" text-anchor="middle">delay from the webcam picture's time stamp to the laptop (ms)</text>
+<polyline class="ln s1" points="72.0,16.0 77.0,16.0 81.9,16.0 86.9,16.0 91.8,16.4 96.8,16.8 101.8,18.0 106.7,22.8 111.7,43.9 116.6,68.2 121.6,77.1 126.6,92.1 131.5,120.8 136.5,148.1 141.4,166.8 146.4,188.0 151.4,219.1 156.3,232.6 161.3,242.6 166.2,242.6 171.2,242.6 176.2,250.5 181.1,250.5 186.1,250.5 191.0,250.5 196.0,250.5 201.0,264.1 205.9,264.1"/>
+<text class="lb" x="214" y="260" text-anchor="start">Cable</text>
+<polyline class="ln s3" points="72.0,16.0 77.0,16.0 81.9,16.0 86.9,16.0 91.8,16.2 96.8,16.5 101.8,16.9 106.7,18.8 111.7,29.1 116.6,49.5 121.6,62.5 126.6,66.0 131.5,68.1 136.5,69.9 141.4,73.0 146.4,77.6 151.4,83.5 156.3,88.9 161.3,95.0 166.2,100.1 171.2,105.3 176.2,111.0 181.1,116.4 186.1,120.0 191.0,123.8 196.0,126.4 201.0,131.0 205.9,135.0 210.9,139.9 215.8,143.1 220.8,145.9 225.8,148.2 230.7,152.5 235.7,155.3 240.6,158.6 245.6,164.0 250.6,165.6 255.5,168.4 260.5,172.7 265.4,172.7 270.4,176.8 275.4,176.8 280.3,180.0 285.3,186.3 290.2,199.8 295.2,199.8 300.2,199.8 305.1,199.8 310.1,205.4 315.0,213.4 320.0,226.9 325.0,226.9 329.9,226.9 334.9,226.9 339.8,226.9 344.8,226.9 349.8,226.9"/>
+<text class="lb" x="358" y="213" text-anchor="start">Router 5 GHz</text>
+<polyline class="ln s2" points="72.0,16.0 77.0,16.0 81.9,16.0 86.9,16.0 91.8,16.1 96.8,16.3 101.8,16.6 106.7,17.4 111.7,22.9 116.6,34.6 121.6,46.2 126.6,53.8 131.5,58.5 136.5,61.5 141.4,63.8 146.4,66.1 151.4,69.3 156.3,72.9 161.3,77.0 166.2,80.8 171.2,84.6 176.2,88.3 181.1,91.7 186.1,94.8 191.0,97.0 196.0,99.0 201.0,100.8 205.9,102.4 210.9,103.8 215.8,105.4 220.8,107.3 225.8,108.7 230.7,110.3 235.7,111.7 240.6,112.9 245.6,114.0 250.6,115.6 255.5,117.1 260.5,118.7 265.4,119.6 270.4,120.6 275.4,121.2 280.3,122.0 285.3,122.6 290.2,123.5 295.2,124.5 300.2,125.3 305.1,126.0 310.1,127.0 315.0,128.3 320.0,129.2 325.0,130.3 329.9,131.1 334.9,132.6 339.8,134.6 344.8,135.5 349.8,136.8 354.7,137.8 359.7,139.2 364.6,139.7 369.6,140.1 374.6,141.1 379.5,141.7 384.5,142.2 389.4,144.7 394.4,145.8 399.4,147.0 404.3,148.0 409.3,149.9 414.2,151.3 419.2,153.6 424.2,156.6 429.1,157.4 434.1,157.4 439.0,157.4 444.0,157.4 449.0,157.8 453.9,158.2 458.9,159.6 463.8,159.6 468.8,163.1 473.8,163.1 478.7,163.7 483.7,163.7 488.6,164.3 493.6,164.9 498.6,165.5 503.5,167.5 508.5,168.2 513.4,168.9 518.4,168.9 523.4,169.7 528.3,170.5 533.3,170.5 538.2,171.3 543.2,172.2 548.2,174.1 553.1,174.1 558.1,175.1 563.0,176.1 568.0,176.1 573.0,176.1 577.9,176.1 582.9,177.3 587.8,178.4 592.8,182.5 597.8,184.1 602.7,184.1 607.7,185.8 612.6,185.8 617.6,185.8 622.6,185.8 627.5,187.6 632.5,189.7 637.4,189.7 642.4,189.7 647.4,192.0 652.3,194.6 657.3,194.6 662.2,197.6 667.2,201.2 672.2,211.2 677.1,211.2 682.1,211.2 687.0,211.2 692.0,211.2 697.0,211.2 701.9,211.2 706.9,211.2 711.8,211.2 716.8,219.1 721.8,219.1 726.7,219.1 731.7,219.1 736.6,219.1 741.6,219.1 746.6,232.6"/>
+<text class="lb" x="489" y="147" text-anchor="start">Router 2.4 GHz</text>
+<line id="xh" class="xh" y1="16" y2="286" visibility="hidden"/><rect id="hit" x="72" y="16" width="744" height="270" fill="transparent"/></svg>
+<div id="tip" class="tip" hidden></div>
+<script>(function(){var D={"Cable":[100.0,100.0,100.0,99.85495,98.06084,96.12751,90.36472,70.79238,24.02811,6.90262,4.39677,2.03935,0.46835,0.11617,0.04456,0.01506,0.00307,0.00154,0.00092,0.00092,0.00092,0.00061,0.00061,0.00061,0.00061,0.00061,0.00031,0.00031,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"Router 5 GHz":[100.0,100.0,99.99794,99.99794,99.10953,97.48488,95.31321,86.69436,51.28326,18.03973,9.24814,7.73043,6.94279,6.3464,5.42097,4.26726,3.16497,2.40406,1.75626,1.35524,1.03854,0.77325,0.58611,0.48945,0.40308,0.35166,0.27763,0.22622,0.17686,0.15013,0.12956,0.11516,0.09254,0.0802,0.06786,0.05141,0.0473,0.04113,0.0329,0.0329,0.02673,0.02673,0.02262,0.01645,0.00823,0.00823,0.00823,0.00823,0.00617,0.00411,0.00206,0.00206,0.00206,0.00206,0.00206,0.00206,0.00206,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"Router 2.4 GHz":[100.0,100.0,100.0,100.0,99.70368,98.49536,96.91857,93.15544,70.1391,38.64613,21.36584,14.44298,11.34926,9.73101,8.66701,7.69821,6.53596,5.43051,4.4049,3.62648,2.98778,2.47804,2.08193,1.77332,1.5814,1.43248,1.30504,1.20064,1.11773,1.03329,0.93502,0.87054,0.80452,0.74771,0.70165,0.6648,0.61107,0.56654,0.52202,0.49899,0.47289,0.4606,0.44064,0.42836,0.4084,0.38844,0.37155,0.35927,0.34085,0.31935,0.30553,0.28864,0.27636,0.2564,0.23184,0.22109,0.20727,0.19652,0.18271,0.1781,0.17503,0.16582,0.16121,0.15661,0.13818,0.1305,0.12283,0.11669,0.10594,0.09826,0.08751,0.07523,0.07216,0.07216,0.07216,0.07216,0.07063,0.06909,0.06448,0.06448,0.05374,0.05374,0.0522,0.0522,0.05067,0.04913,0.0476,0.04299,0.04145,0.03992,0.03992,0.03838,0.03685,0.03685,0.03531,0.03378,0.03071,0.03071,0.02917,0.02764,0.02764,0.02764,0.02764,0.0261,0.02457,0.01996,0.01842,0.01842,0.01689,0.01689,0.01689,0.01689,0.01535,0.01382,0.01382,0.01382,0.01228,0.01075,0.01075,0.00921,0.00768,0.00461,0.00461,0.00461,0.00461,0.00461,0.00461,0.00461,0.00461,0.00461,0.00307,0.00307,0.00307,0.00307,0.00307,0.00307,0.00154,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]};
+var s=document.getElementById('tail'),h=document.getElementById('hit'),c=document.getElementById('xh'),t=document.getElementById('tip');
+h.addEventListener('mousemove',function(e){var b=s.getBoundingClientRect(),k=840/b.width,px=(e.clientX-b.left)*k,v=Math.max(0,Math.min(300,(px-72)/(744)*300)),i=Math.round(v/2);
+c.setAttribute('x1',72+i*2/300*744);c.setAttribute('x2',72+i*2/300*744);c.setAttribute('visibility','visible');
+t.hidden=false;t.textContent='Later than '+i*2+' ms: '+Object.keys(D).map(function(n){var p=D[n][i];return n+' '+(p===0?'none':p<0.01?p.toFixed(4)+' %':p<1?p.toFixed(3)+' %':p.toFixed(1)+' %');}).join(' · ');});
+h.addEventListener('mouseleave',function(){c.setAttribute('visibility','hidden');t.hidden=true;});})();</script>
+
+    </div>
+    <div class="prose">
+      <p><b>A late frame is not a lost frame.</b> Each frame carries the time the satellite received it from the webcam, and that time is converted to the laptop&rsquo;s clock. A late arrival therefore doesn&rsquo;t change when the recording says the picture was taken. The lines end at the latest frame of each recording. Delay matters for the live preview, and it shows how much margin the connection has.</p>
+      <p><b>The laptop&rsquo;s own recording was not disturbed on any connection:</b> both FLIR cameras lost 0 frames, sound had 0 interruptions, and no heartbeat pulse was missing. The FLIR Blackfly&rsquo;s frames reached the program about 1&nbsp;second late twice on the cable and once on 5&nbsp;GHz. Nothing was lost, but use the camera&rsquo;s own time for those moments.</p>
+    </div>
+  </section>
+
+  <section id="stability">
+    <div class="section-head"><span class="section-num">02</span><h2>Does the cable hold for a whole session?</h2></div>
+    <div class="prose"><p>Yes. Five long recordings over the cable, 7.5 hours in total, all finished with complete videos and time tables.</p></div>
+    <div class="table-card"><div class="runs-wrap"><table class="runs">
+      <thead><tr><th>Recording</th><th>Length</th><th>Delay p95</th><th>Latest frame</th><th>Clock sync</th><th>Lost, webcam 1</th><th>Lost, webcam 2</th></tr></thead>
+      <tbody>
+        <tr><td>Overnight 1</td><td>90 min</td><td>23 ms</td><td>70 ms</td><td>&plusmn;0.50 ms</td><td>0</td><td>412</td></tr>
+        <tr><td>Overnight 2</td><td>90 min</td><td>21 ms</td><td>61 ms</td><td>&plusmn;0.49 ms</td><td>5</td><td>3,361</td></tr>
+        <tr><td>Overnight 3</td><td>90 min</td><td>21 ms</td><td>68 ms</td><td>&plusmn;0.47 ms</td><td>0</td><td>3,196</td></tr>
+        <tr><td>Full rig</td><td>92.6 min</td><td>20 ms</td><td>56 ms</td><td>&plusmn;0.48 ms</td><td>4,056</td><td>4,068</td></tr>
+        <tr><td><b>Final settings</b></td><td>84.6 min</td><td>20 ms</td><td>62 ms</td><td>&plusmn;0.48 ms</td><td><b>3</b></td><td><b>34</b></td></tr>
+      </tbody></table></div></div>
+    <div class="prose">
+      <p>Webcam 1 is ACA0382F and webcam 2 is 5D87D76F. Each recording has about 160,000 frames per webcam, so 3,361 lost frames is about 2&nbsp;%, and the final settings lost 0.02&nbsp;% at most. The next section explains the losses.</p>
+      <p>The final-settings recording had no FLIR cameras, and nobody was working in front of the webcams for most of it. It was planned for 90 minutes and stopped at 84.6 because a timer left over from an earlier failed start ended it. The system itself did not fail.</p>
+    </div>
+  </section>
+
+  <section id="findings">
+    <div class="section-head"><span class="section-num">03</span><h2>Where frames are lost: the webcams</h2></div>
+
+    <div class="bug">
+      <div class="bug-head"><span class="bug-num">01</span><span class="bug-title">Webcam sharpness below 128 loses frames on a fixed rhythm</span></div>
+      <dl>
+        <dt>Symptom</dt><dd>Both webcams lost 2 frames every 2.73&nbsp;s in all three full-rig runs (2.4&nbsp;%), at the same rate on cable and Wi-Fi.</dd>
+        <dt>Cause</dt><dd><span class="arrow">&rarr;</span> Sharpness had been set to 64, on an earlier recommendation of ours that turned out to be wrong.</dd>
+        <dt>Found by</dt><dd>Switching sharpness while the video ran: 0, 64 and 96 lose frames on this rhythm, 128 and 160 don&rsquo;t.</dd>
+        <dt>Result</dt><dd><span class="fixed">Fixed</span>: both webcams are back at 128, and the rhythm was gone in the 84.6-minute recording.</dd>
+      </dl>
+    </div>
+
+    <div class="bug">
+      <div class="bug-head"><span class="bug-num">02</span><span class="bug-title">LED flashes make webcam 2 drop frames</span></div>
+      <dl>
+        <dt>Symptom</dt><dd>Webcam 2 lost about 2 frames at nearly every LED flash, up to 3,361 in 90 minutes.</dd>
+        <dt>Cause</dt><dd><span class="arrow">&rarr;</span> The uncovered LED lit up a large part of its picture. That is not the whole explanation: in the full-rig run webcam 1 saw an even larger glare, and its losses followed the sharpness rhythm, not the LED. We don&rsquo;t know why webcam 2 is more sensitive. No webcam setting we tried stopped it reliably.</dd>
+        <dt>Found by</dt><dd>Matching every gap to the heartbeat log.</dd>
+        <dt>Result</dt><dd><span class="fixed">Handled at the rig</span>: with the LED covered, webcam 2 lost 34 frames in 84.6 minutes. Most of its remaining gaps (13 of 17) still follow a flash. Both webcams still see the covered LED clearly: every pulse we checked could be measured, so it can still mark the time.</dd>
+      </dl>
+    </div>
+
+    <div class="bug">
+      <div class="bug-head"><span class="bug-num">03</span><span class="bug-title">Movement in front of the webcams also loses frames</span></div>
+      <dl>
+        <dt>Symptom</dt><dd>In a 92-second test at 1280&times;720 with someone moving, the webcams lost 63 and 115 frames. Once the scene was still, they lost none.</dd>
+        <dt>Cause</dt><dd><span class="arrow">&rarr;</span> The webcam sends a damaged frame and the driver discards it. It happens without our software and at 960&times;720 too.</dd>
+        <dt>Found by</dt><dd>Recording directly from the webcams on 2026-12-14, with automatic exposure.</dd>
+        <dt>Result</dt><dd><span class="open">Open</span>: accepted by Juan on 2026-12-14. It has not been measured again with the final settings, and it matters for body tracking. Gaps were up to about 170&nbsp;ms.</dd>
+      </dl>
+    </div>
+  </section>
+
+  <section id="settings">
+    <div class="section-head"><span class="section-num">04</span><h2>Settings to use</h2></div>
+    <div class="table-card"><div class="runs-wrap"><table class="runs">
+      <thead><tr><th>Setting</th><th>Value</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>Connection</td><td>Cable</td><td>Shortest and steadiest delay</td></tr>
+        <tr><td>Picture size</td><td>1280&times;720 at 30 frames/s</td><td>1920&times;1080 loses 5&ndash;8 % of frames in every test</td></tr>
+        <tr><td>Exposure</td><td>Fixed, 31.2 ms, gain 128</td><td>30.01 frames/s; automatic gives 29.93</td></tr>
+        <tr><td>Sharpness</td><td>128</td><td>Lower values lose frames every 2.73 s</td></tr>
+        <tr><td>LED</td><td>Small and dim in both pictures</td><td>Marks the time and costs few frames</td></tr>
+      </tbody></table></div></div>
+    <div class="prose">
+      <p>The webcams and the satellite&rsquo;s settings file already have these values. With fixed exposure the picture does not adapt to the light, so check the brightness in the preview before each session. A 31&nbsp;ms exposure also blurs fast movement: a hand moving at 1&nbsp;m/s smears about 3&nbsp;cm. More light would allow a shorter exposure.</p>
+      <p><b>The webcams&rsquo; frame times are about 35&nbsp;ms late.</b> With the final settings, the LED appears in the video 36&nbsp;ms (webcam 1) and 33&ndash;35&nbsp;ms (webcam 2) after it really flashed, and this did not drift over the 84.6 minutes. It is separate from the network delay above, and it stays in the recording&rsquo;s times. A recording from 2026-12-14 with automatic exposure gives the same within the uncertainty (38&nbsp;&plusmn;&nbsp;2 and 36&nbsp;&plusmn;&nbsp;5&nbsp;ms). The 60 and 67&nbsp;ms we quoted on 2026-12-14 came from a different way of measuring. No correction is applied to the recordings.</p>
+    </div>
+  </section>
+
+  <section id="open">
+    <div class="section-head"><span class="section-num">05</span><h2>What this does not cover</h2></div>
+    <div class="open-grid">
+      <div class="open-card next">
+        <h4>Everything together, with the final settings</h4>
+        <p>The full rig ran with sharpness 64, and the final settings ran without the FLIR cameras. The planned 4&ndash;6 hour full-rig run (Proposal P266) would cover both at once.</p>
+      </div>
+      <div class="open-card">
+        <h4>Movement with the final settings</h4>
+        <p>A few minutes of someone moving in front of both webcams would show how many frames body tracking will miss.</p>
+      </div>
+      <div class="open-card">
+        <h4>Wi-Fi is less certain than the cable</h4>
+        <p>There is one short run per band, in one room and at the usual distance. Distance was not tested because this lab has no room for it. If Wi-Fi is ever needed, test it first in the experiment room.</p>
+      </div>
+      <div class="open-card">
+        <h4>Sleeve recordings</h4>
+        <p>The sleeve&rsquo;s own recordings from the full-rig runs were not checked here. In the overnight runs the sleeve kept streaming throughout.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="next" class="closing">
+    <div class="section-head"><span class="section-num">06</span><h2>What this means for the experiments</h2></div>
+    <div class="prose">
+      <p>The cable is ready to use. It kept its delay and clock sync steady in all five long recordings, including one with the full rig. If it ever fails, the 5&nbsp;GHz router is a workable backup. What limits the video now is the webcams, so any further work should go into how they handle movement, not into the network.</p>
+    </div>
+  </section>
+
+  <footer>
+    <span>Data: cortex, /cdz/pesaranlab/agents/juan/satellite-video-acquisition/ &middot; 2026-12-14-remote-bench, 2026-12-14-cable-check, 2026-12-15-webcam-settings, 2026-12-15-full-rig</span>
+    <span>Report generated 2026-12-15</span>
+  </footer>
+
+</div>
+
+</body>
+</html>
