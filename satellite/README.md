@@ -160,6 +160,17 @@ arrival times (`lost_frames_source` "receiver", `late_arrivals` null; the text s
 manifest's `stream_check` blocks carry `dropped_frames` (= `lost_frames`), `late_arrivals` and `lost_frames_source`. The two clocks (receiving laptop and satellite) are unrelated, so that difference is
 not a true latency; only its drift and scatter are meaningful. Tests: `python -m unittest tests.test_satellite_stream_check`.
 
+## Desktop shortcuts on the Windows laptop
+Run once from the repo folder (no admin rights needed):
+
+    powershell -ExecutionPolicy Bypass -File scripts\laptop_shortcuts.ps1
+
+It puts "Video recording" (`scripts\launch_gui.bat`, conda env `video_recording_gui`) and "Satellite cameras"
+(`satellite\launch_satellite_window.bat`, conda env `thalamus`) on the Desktop; double-click to start. A minimized
+console runs next to the program and stays open with the message when the program fails. Options: `-DryRun` (only
+print), `-Force` (overwrite another shortcut of the same name), `-Remove`, `-Desktop <folder>`. Each .bat finds its
+environment itself (override: `VIDEO_GUI_PYTHON` / `THALAMUS_PYTHON`); `--check` tests it without opening a window.
+
 ## Storing the incoming video: receiver_service.py
 
 Run inside the laptop's `thalamus` conda env while `launch_receiver.bat` is running and `sat_cam1` is Running:
