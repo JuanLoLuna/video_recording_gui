@@ -149,6 +149,31 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(FakePopen.instances[0].killed)
         self.assertEqual(FakePopen.instances[0].kw["cwd"], str(Path(self.tmp.name) / "logs"))
 
+    def test_windows_close_ends_the_whole_tree_before_the_child(self):
+        seen = []
+        d = Path(tempfile.mkdtemp())
+
+        def make(end_tree):
+            proc = wp.ManagedProcess("receiver", ["python"], d, d / "r.log", popen=FakePopen, end_tree=end_tree)
+            proc.start(0.0)
+            proc.proc.pid = 4321
+            return proc
+        proc = make(lambda pid: seen.append((pid, proc.proc.terminated)))
+        proc.stop()
+        self.assertEqual(seen, [(4321, False)])                # while the child still lives: else its children are not found
+        self.assertFalse(proc.alive)
+        proc.stop()
+        self.assertEqual(len(seen), 1)                         # already stopped: nothing more
+
+        def broken(pid):
+            raise OSError("no taskkill")
+        proc = make(broken)
+        proc.stop()
+        self.assertTrue(proc.proc.terminated)                  # the child itself is still stopped
+        calls = []
+        wp.end_tree_windows(4321, run=lambda cmd, **kw: calls.append(cmd))
+        self.assertEqual(calls, [["taskkill", "/PID", "4321", "/T", "/F"]])
+
     def test_kill_when_terminate_is_ignored(self):
         svc, proc = self.make()
         svc.ensure(0.0)

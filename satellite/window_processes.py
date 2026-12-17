@@ -115,6 +115,14 @@ def port_open(host: str, port: int, timeout: float = 0.3) -> bool:
         return False
 
 
+def end_tree_windows(pid: int, run: Callable = subprocess.run) -> None:
+    """End process `pid` and everything it started. On Windows Popen.terminate() ends only `pid` itself, and the
+    receiver (python -m thalamus.pipeline) runs its own child, native.exe: that one stayed behind after every close,
+    still connected to the satellite (2026-12-17). Must run while `pid` is alive: it is how its children are found."""
+    run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
 # ---------------------------------------------------------------- one child process
 class ManagedProcess:
     """A child this window started. popen/clock are injectable for tests."""
@@ -122,11 +130,13 @@ class ManagedProcess:
     def __init__(self, name: str, argv: list[str], cwd: Path, log_path: Path, *,
                  popen: Callable = subprocess.Popen, creationflags: int = 0,
                  before_start: Optional[Callable[[], None]] = None,
-                 restart_every_s: float = RESTART_EVERY_S, env: Optional[dict] = None):
+                 restart_every_s: float = RESTART_EVERY_S, env: Optional[dict] = None,
+                 end_tree: Optional[Callable[[int], None]] = end_tree_windows if os.name == "nt" else None):
         self.name, self.argv, self.cwd, self.log_path = name, argv, Path(cwd), Path(log_path)
         self.popen, self.creationflags, self.before_start = popen, creationflags, before_start
         self.restart_every_s = restart_every_s
         self.env = env
+        self.end_tree = end_tree        # Windows only; elsewhere terminate() lets the child stop its own children
         self.proc = None
         self.t_start: Optional[float] = None
         self.starts = 0
@@ -175,8 +185,13 @@ class ManagedProcess:
         p = self.proc
         if p is None or p.poll() is not None:
             return
+        if self.end_tree is not None:
+            try:
+                self.end_tree(p.pid)
+            except Exception:
+                pass                        # terminate() below still ends the child itself
         try:
-            p.terminate()
+            p.terminate()                   # does nothing when it has ended already
             p.wait(grace_s)
         except Exception:
             try:
