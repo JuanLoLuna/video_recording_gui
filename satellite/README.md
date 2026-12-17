@@ -288,7 +288,7 @@ right one into the laptop window's Settings). Green = Thalamus up, camera on, a 
 the cable and router connections on/off and edits the laptop's cable and router addresses (`satellite/configs/camera_pc.local.json`, git-ignored) and restarts the clock
 logger if the window started it. Closing the window stops only what it started. Logs: `satellite/logs/`.
 Desktop launcher: copy `camera_pc_window.desktop` to ~/Desktop, replace the /home/USER placeholders with the real
-home folder, and allow launching. Tests: `python -m unittest tests.test_camera_pc_logic`; headless:
+home folder, and allow launching. Icon: `icons/satellite_camera.png`, drawn from `icons/satellite_camera.svg`. Tests: `python -m unittest tests.test_camera_pc_logic`; headless:
 `QT_QPA_PLATFORM=offscreen python satellite/camera_pc_window.py --fake --screenshot out.png --quit-after 5`.
 Checked 2026-11-30 on the satellite (offscreen, Thalamus and a hand-started clock logger already running): found both,
 camera on, laptop answering (label `laptop`, round trip 3.4 ms), green. Starting the children itself: NOT yet checked.

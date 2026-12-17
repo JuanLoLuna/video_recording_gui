@@ -658,3 +658,15 @@ class WebcamExposureTest(unittest.TestCase):
         import webcam_setup as ws
         self.assertEqual(ws.DEFAULT_CONTROLS, cl.webcam_controls(cl.DEFAULT_SETTINGS))
         self.assertEqual(list(ws.DEFAULT_CONTROLS), list(cl.webcam_controls(cl.DEFAULT_SETTINGS)))
+
+
+class IconTest(unittest.TestCase):
+    def test_launcher_and_window_use_the_same_existing_icon(self):
+        sat = Path(cl.__file__).resolve().parent
+        lines = [s for s in (sat / "camera_pc_window.desktop").read_text().splitlines() if s.startswith("Icon=")]
+        self.assertEqual(len(lines), 1)
+        icon = sat.parent / lines[0].split("/video_recording_gui/")[1]
+        data = icon.read_bytes()
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(int.from_bytes(data[16:20], "big"), 256)          # width in px
+        self.assertIn('"icons" / "%s"' % icon.name, (sat / "camera_pc_window.py").read_text(encoding="utf-8"))

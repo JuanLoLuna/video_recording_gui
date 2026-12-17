@@ -63,6 +63,7 @@ POLL_S = 3.0
 CAMERA_RETRY_S = 10.0
 CLOCK_HTTP_TIMEOUT_S = 2.0
 TITLE = "Satellite camera computer"
+ICON_PATH = _HERE / "icons" / "satellite_camera.png"     # also named in camera_pc_window.desktop
 
 
 def _short(exc, n=160):
@@ -877,6 +878,7 @@ def main(argv=None) -> int:
         settings, warning = cl.load_settings(settings_path)
     q = _qt()
     app = q.QApplication(sys.argv[:1])
+    app.setWindowIcon(q.QIcon(str(ICON_PATH)))    # title bar and dock (a missing file just means no icon)
     ctrl = Controller(settings, settings_path, fake=a.fake)
     ctrl.settings_warning = warning
     win = build_window(ctrl)
