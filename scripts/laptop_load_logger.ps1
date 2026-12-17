@@ -13,6 +13,7 @@ Usage:
 
   -OutDir  folder for the files (created if missing). Default C:\thalamus_recordings\load_logs
   -Label   short name of the run, put in the file names. Default "run"
+  -Seconds stop by itself after this many seconds (0 = run until Ctrl+C). Default 0
 
 Files written (all start with load_<yyyyMMdd_HHmmss>_<Label>_):
   ..._counters.csv     one row per second, one column per counter (typeperf)
@@ -28,7 +29,8 @@ These numbers are NOT PIDs and can change when a process starts or exits; the
 
 param(
     [string]$OutDir = "C:\thalamus_recordings\load_logs",
-    [string]$Label = "run"
+    [string]$Label = "run",
+    [int]$Seconds = 0
 )
 
 $ErrorActionPreference = "Continue"
@@ -149,7 +151,10 @@ try {
     $wifiWriter.AutoFlush = $true
     $wifiWriter.WriteLine("time,ssid,bssid,radio_type,channel,receive_rate_mbps,transmit_rate_mbps,signal_pct,state")
 
+    $deadline = $null
+    if ($Seconds -gt 0) { $deadline = (Get-Date).AddSeconds($Seconds) }
     while ($true) {
+        if (($null -ne $deadline) -and ((Get-Date) -ge $deadline)) { break }
         $t = Get-Date -Format "yyyy-MM-ddTHH:mm:ss.fff"
         $w = Get-WifiInfo
         if ($null -eq $w) {
@@ -170,6 +175,7 @@ finally {
         try {
             if (-not $tp.HasExited) {
                 # Ctrl+C normally reaches typeperf too (same console); give it a moment, then force.
+                # With -Seconds nothing stops typeperf, so it is force-stopped here (rows are already on disk).
                 [void]$tp.WaitForExit(3000)
             }
             if (-not $tp.HasExited) { Stop-Process -Id $tp.Id -Force }
