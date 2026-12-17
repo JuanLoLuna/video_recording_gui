@@ -569,10 +569,10 @@ h.addEventListener('mouseleave',function(){c.setAttribute('visibility','hidden')
     <div class="bug">
       <div class="bug-head"><span class="bug-num">03</span><span class="bug-title">Movement in front of the webcams also loses frames</span></div>
       <dl>
-        <dt>Symptom</dt><dd>In a 92-second test at 1280&times;720 with someone moving, the webcams lost 63 and 115 frames. Once the scene was still, they lost none.</dd>
+        <dt>Symptom</dt><dd>In a 92-second test at 1280&times;720 with someone moving, the webcams lost 63 and 115 frames. Once the scene was still, they lost none. With the final settings (2026-12-17), 35 seconds of movement cost 20 of 1,049 frames (1.9&nbsp;%) on webcam 1 and 11 of 1,049 (1.0&nbsp;%) on webcam 2.</dd>
         <dt>Cause</dt><dd><span class="arrow">&rarr;</span> The webcam sends a damaged frame and the driver discards it. It happens without our software and at 960&times;720 too.</dd>
-        <dt>Found by</dt><dd>Recording directly from the webcams on 2026-12-14, with automatic exposure.</dd>
-        <dt>Result</dt><dd><span class="open">Open</span>: accepted by Juan on 2026-12-14. It has not been measured again with the final settings, and it matters for body tracking. Gaps were up to about 170&nbsp;ms.</dd>
+        <dt>Found by</dt><dd>Recording directly from the webcams on 2026-12-14, with automatic exposure; counted again through our software on 2026-12-17. The two tests differ too much to say that the new settings help.</dd>
+        <dt>Result</dt><dd><span class="open">Open</span>: accepted by Juan on 2026-12-14. It matters for body tracking: with the final settings most losses were 2 frames in a row, a gap of 100&nbsp;ms. On 2026-12-14 gaps reached about 170&nbsp;ms.</dd>
       </dl>
     </div>
   </section>
@@ -602,8 +602,8 @@ h.addEventListener('mouseleave',function(){c.setAttribute('visibility','hidden')
         <p>The full rig ran with sharpness 64, and the final settings ran without the FLIR cameras. The planned 4&ndash;6 hour full-rig run (Proposal P266) would cover both at once.</p>
       </div>
       <div class="open-card">
-        <h4>Movement with the final settings</h4>
-        <p>A few minutes of someone moving in front of both webcams would show how many frames body tracking will miss.</p>
+        <h4>Longer and faster movement</h4>
+        <p>Movement with the final settings was measured once, for 35 seconds. The share of lost frames may differ with faster movement or over a whole session.</p>
       </div>
       <div class="open-card">
         <h4>Wi-Fi is less certain than the cable</h4>
@@ -624,8 +624,8 @@ h.addEventListener('mouseleave',function(){c.setAttribute('visibility','hidden')
   </section>
 
   <footer>
-    <span>Data: cortex, /cdz/pesaranlab/agents/juan/satellite-video-acquisition/ &middot; 2026-12-14-remote-bench, 2026-12-14-cable-check, 2026-12-15-webcam-settings, 2026-12-15-full-rig</span>
-    <span>Report generated 2026-12-15</span>
+    <span>Data: cortex, /cdz/pesaranlab/agents/juan/satellite-video-acquisition/ &middot; 2026-12-14-remote-bench, 2026-12-14-cable-check, 2026-12-15-webcam-settings, 2026-12-15-full-rig, 2026-12-17-movement-final-settings</span>
+    <span>Report generated 2026-12-15, movement result added 2026-12-17</span>
   </footer>
 
 </div>
