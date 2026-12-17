@@ -204,6 +204,46 @@ class ExposureDialogTest(unittest.TestCase):
         self.flush(d)
         self.assertEqual(self.ctrl.webcam_errors, [])
 
+    def test_new_pictures_are_drawn_by_the_fast_timer_once_each(self):
+        class Worker:
+            seq, picture, width = 1, (4, 2, 12, bytes([200, 10, 10] * 4) * 2), None
+
+            def latest(self):
+                return self.seq, self.picture, "rgb888"
+
+            def set_width(self, width):
+                self.width = width
+
+            def snapshot(self):
+                return {"enabled": True, "fps": 30.0, "frame_age_s": 0.01, "picture": self.picture,
+                        "picture_format": "rgb888", "picture_seq": self.seq, "picture_age_s": 0.01, "error": None}
+        n = self.ctrl.camera_nodes[0]
+        self.ctrl.previews = {n: Worker()}
+        self.win.refresh()
+        pic, drawn = self.win.pics[n], []
+        self.assertGreaterEqual(self.ctrl.previews[n].width, 160)            # decoded at the width it is shown at
+        self.assertEqual(pic._pm.toImage().pixelColor(1, 1).getRgb()[:3], (200, 10, 10))   # colour on screen
+        pic.set_picture = drawn.append
+        self.win.draw_new_pictures()
+        self.assertEqual(len(drawn), 0)                                      # nothing new: nothing drawn
+        self.ctrl.previews[n].seq = 2
+        self.win.draw_new_pictures()
+        self.win.draw_new_pictures()
+        self.assertEqual(len(drawn), 1)
+        self.assertLessEqual(self.win.pic_timer.interval(), 15)              # (the 0.5 s timer would show 2 pictures/s)
+
+    def test_picture_made_for_the_box_is_not_rescaled(self):
+        from PyQt6 import QtGui
+        import status_widgets
+        pic = status_widgets.build(w._qt()).AspectLabel()                    # on its own: no layout resizes it
+        for size, same in (((400, 225), True), ((399, 224), True), ((200, 112), False), ((480, 270), False)):
+            pm = QtGui.QPixmap(*size)
+            pm.fill(QtGui.QColor("red"))
+            pic.resize(400, 225)
+            pic.set_picture(pm)
+            pic.grab()                                                       # paints
+            self.assertEqual(pic._scaled is pm, same, size)
+
     def test_fake_mode_executes_nothing(self):
         ctrl = w.Controller(dict(cl.DEFAULT_SETTINGS), fake=True)
         ctrl.run = run = Runner()

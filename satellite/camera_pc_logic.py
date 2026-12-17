@@ -41,11 +41,15 @@ DEFAULT_SETTINGS = {
     "clock_log_dir": "~/clock_log",
     "show_thalamus_window": False,
     "preview_enabled": True,         # pictures of the cameras inside the window ("Preview: on/off" button)
-    "preview_max_fps": 1,            # keyframes decoded per second per camera (0 = no pictures at all)
+    "preview_mode": "smooth",        # "smooth" = every frame decoded, colour; "keyframes" = about 1 grey picture per second
+    "preview_fps": 30,               # "smooth": pictures per second per camera (30 or more = every frame)
+    "preview_max_fps": 1,            # "keyframes": keyframes decoded per second per camera; 0 = no pictures at all (both modes)
     "details_open": False,           # the "Details" section at the bottom of the window is open
 }
 LABELS = ("cable", "router")        # clock-logger labels, one per laptop address setting
-PREVIEW_WIDTH = 480                 # picture width in px (one picture per camera, side by side)
+PREVIEW_WIDTH = 960                 # picture width in px when the window opens (one picture per camera, side by side)
+PREVIEW_MAX_WIDTH = 1280            # a larger window shows larger pictures, up to the cameras' own width
+PREVIEW_EVERY_FRAME_FPS = 30.0      # preview_fps from here on: no rate limit, every decoded frame is shown
 NO_FRAMES_WARN_S = 3.0              # previews on, camera Running, no frames for longer than this: orange
 ANSWER_MAX_AGE_S = 10.0             # newest row older than this: "no answer for N s"
 
@@ -389,6 +393,28 @@ def decide_status(thalamus_state: str, camera_on: Optional[bool], laptops: list[
 def preview_node(camera: str) -> str:
     """Thalamus node whose image stream is shown for a camera: the H264 converter of that camera."""
     return camera + "_h264"
+
+
+def preview_mode_fps(settings: dict) -> tuple[str, float]:
+    """(mode, pictures per second) for the preview workers; 0 = no pictures (preview_max_fps 0, or a bad number).
+    "smooth" (also for an unknown mode) uses preview_fps, so the preview_max_fps 1 in settings files from before
+    the smooth preview does not slow it down; "keyframes" uses preview_max_fps."""
+    def number(key):
+        try:
+            return float(settings.get(key, DEFAULT_SETTINGS[key]) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    keyframes = str(settings.get("preview_mode") or "").strip().lower() == "keyframes"
+    old = number("preview_max_fps")
+    if keyframes or old <= 0:
+        return ("keyframes" if keyframes else "smooth"), max(old, 0.0)
+    fps = number("preview_fps")
+    return "smooth", 1000.0 if fps >= PREVIEW_EVERY_FRAME_FPS else max(fps, 0.0)
+
+
+def preview_width(shown_px: float) -> int:
+    """Width to decode a picture at when it is shown shown_px (device pixels) wide: the same, even, within limits."""
+    return min(PREVIEW_MAX_WIDTH, max(160, int(round(shown_px / 2.0)) * 2))
 
 
 def preview_caption(camera: str, fps: float, frame_age_s: Optional[float], error: Optional[str]) -> str:

@@ -50,8 +50,9 @@ def build(q):
 
         def set_picture(self, pm) -> None:
             """pm: QPixmap at any size, or None to show the placeholder text."""
+            if self._pm is None or pm is None:     # only on a change: restyling for every picture is costly at 30/s
+                self.setStyleSheet("" if pm is not None else "border: 1px dashed #aaa; color: #777;")
             self._pm, self._scaled = pm, None
-            self.setStyleSheet("" if pm is not None else "border: 1px dashed #aaa; color: #777;")
             self.update()
 
         def hasHeightForWidth(self):
@@ -69,7 +70,10 @@ def build(q):
         def paintEvent(self, event):
             if self._pm is None:
                 return super().paintEvent(event)
-            if self._scaled is None or self._scaled.size() != self.size():
+            dw, dh = self.width() - self._pm.width(), self.height() - self._pm.height()
+            if 0 <= dw <= 2 and 0 <= dh <= 2:      # made for this size (rounding apart): drawn as it is, sharp and cheap
+                self._scaled = self._pm
+            elif self._scaled is None or self._scaled.size() != self.size():
                 self._scaled = self._pm.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio,
                                                Qt.TransformationMode.SmoothTransformation)
             p = q.QPainter(self)

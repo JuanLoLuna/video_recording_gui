@@ -27,14 +27,24 @@ def is_keyframe(data: bytes) -> bool:
 
 class RateLimiter:
     """allow(now) is True about max_fps times per second (gaps of at least 90% of 1/max_fps, so an IDR every
-    14 frames at 15 fps = 0.93 s still passes at max_fps 1); max_fps <= 0 never allows."""
+    14 frames at 15 fps = 0.93 s still passes at max_fps 1); max_fps <= 0 never allows.
+    paced=True (smooth preview): a schedule of exactly 1/max_fps, so 12 pictures/s out of 30 frames/s come out
+    as 12 (the gap rule would give 10); after a gap it does not catch up in a burst."""
 
-    def __init__(self, max_fps: float):
+    def __init__(self, max_fps: float, paced: bool = False):
         self.min_gap = 0.9 / max_fps if max_fps and max_fps > 0 else None
+        self.period = 1.0 / max_fps if paced and max_fps and max_fps > 0 else None
+        self.due: Optional[float] = None
         self.last: Optional[float] = None
 
     def allow(self, now: float) -> bool:
         if self.min_gap is None:
+            return False
+        if self.period is not None:
+            if self.due is None or now >= self.due - 0.002:
+                self.due = now + self.period if self.due is None else max(self.due + self.period, now)
+                self.last = now
+                return True
             return False
         if self.last is None or now - self.last >= self.min_gap:
             self.last = now

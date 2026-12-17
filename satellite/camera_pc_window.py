@@ -26,8 +26,10 @@ worker thread, also while Thalamus streams) so the preview shows the effect; OK 
 OK with only exposure changes does not restart the clock logger.  A v4l2-ctl failure shows under Details ("Webcams").  Logs: satellite/logs/camera_thalamus.log, clock_logger.log.
 
 --fake: nothing is started or contacted; canned values are shown (for screenshots).
+Pictures: every frame of each camera, in colour, decoded at the width it is shown at (preview_mode "smooth", preview_fps 30);
+preview_mode "keyframes" = about one grey picture per second, for a computer with little processor to spare.
 Threads: as in satellite_window.py: the GUI thread never blocks; workers put results on a queue drained by a
-0.5 s QTimer.
+0.5 s QTimer; a second, fast QTimer only draws a new picture when there is one.
 """
 from __future__ import annotations
 
@@ -56,6 +58,7 @@ import webcam_setup as ws  # noqa: E402
 import window_processes as wp  # noqa: E402
 
 TICK_MS = 500
+PICTURE_TICK_MS = 10      # looks for a new picture this often (30 frames/s arrive every 33 ms); no new one = no work
 POLL_S = 3.0
 CAMERA_RETRY_S = 10.0
 CLOCK_HTTP_TIMEOUT_S = 2.0
@@ -217,18 +220,18 @@ class Controller:
         """Once connected: one PreviewWorker per camera on <camera>_h264 (they follow reconnects themselves)."""
         if self.previews or self.fake or not self.connected:
             return
-        fps = float(self.settings.get("preview_max_fps", 1) or 0)
+        mode, fps = cl.preview_mode_fps(self.settings)
         if fps <= 0:
             return
         on = bool(self.settings.get("preview_enabled", True))
         for n in self.camera_nodes:
-            w = pv.PreviewWorker(self.control, cl.preview_node(n), fps, cl.PREVIEW_WIDTH, enabled=on)
+            w = pv.PreviewWorker(self.control, cl.preview_node(n), fps, cl.PREVIEW_WIDTH, enabled=on, mode=mode)
             w.start()
             self.previews[n] = w
 
     @property
     def preview_available(self) -> bool:
-        return self.fake or float(self.settings.get("preview_max_fps", 1) or 0) > 0
+        return self.fake or cl.preview_mode_fps(self.settings)[1] > 0
 
     @property
     def preview_on(self) -> bool:
@@ -250,8 +253,20 @@ class Controller:
         if self.fake:
             on = self.preview_on
             return {n: {"enabled": on, "fps": 15.0, "frame_age_s": 0.05, "picture": self.fake_pictures[n],
+                        "picture_format": "gray",
                         "picture_seq": 1, "error": None} for n in self.camera_nodes}
         return {n: (self.previews[n].snapshot() if n in self.previews else None) for n in self.camera_nodes}
+
+    def latest_picture(self, n):
+        """(picture_seq, picture, picture_format) of camera n, or None (no worker, or canned pictures)."""
+        w = self.previews.get(n)
+        return w.latest() if w is not None and self.preview_on else None
+
+    def set_picture_width(self, n, shown_px):
+        """Camera n is shown shown_px wide: decode its next pictures at that width (sharp, and no more work than needed)."""
+        w = self.previews.get(n)
+        if w is not None:
+            w.set_width(cl.preview_width(shown_px))
 
     def _frame_gaps(self, snaps: dict, now: float) -> dict:
         """node -> seconds without frames, for cameras that are Running with the preview on and stall."""
@@ -720,13 +735,17 @@ def build_window(ctrl: Controller):
             self.timer = q.QTimer(self)
             self.timer.timeout.connect(self.refresh)
             self.timer.start(TICK_MS)
+            self.pic_timer = q.QTimer(self)
+            self.pic_timer.setTimerType(q.Qt.TimerType.PreciseTimer)
+            self.pic_timer.timeout.connect(self.draw_new_pictures)
+            self.pic_timer.start(PICTURE_TICK_MS)
             self.refresh()
             self.fit()
 
         def fit(self):
-            """Size the window to what it shows now: wide enough for the pictures side by side (480 px each), as
+            """Size the window to what it shows now: wide enough for the pictures side by side (PREVIEW_WIDTH each), as
             high as the layout needs at that width; never beyond the screen."""
-            w = 480 * len(ctrl.camera_nodes) + 40 if self._pics_visible else 560
+            w = cl.PREVIEW_WIDTH * len(ctrl.camera_nodes) + 40 if self._pics_visible else 560
             w = max(w, self.layout().minimumSize().width())   # the open indicator box keeps one line per row
             if self._avail:
                 w = min(w, self._avail.width() - 40)
@@ -789,14 +808,33 @@ def build_window(ctrl: Controller):
                     pic.set_picture(None)
                     pic.setText(cl.preview_caption(n, snap["fps"], snap["frame_age_s"], snap["error"]))
                     continue
-                key = snap["picture_seq"]
-                if self.shown.get(n) == key:
-                    continue
-                self.shown[n] = key
-                w, h, stride, data = snap["picture"]
-                img = q.QImage(data, w, h, stride, q.QImage.Format.Format_Grayscale8).copy()
-                pic.set_ratio(h / w)
-                pic.set_picture(q.QPixmap.fromImage(img))
+                ctrl.set_picture_width(n, pic.width() * pic.devicePixelRatioF())
+                self.draw_picture(n, snap["picture_seq"], snap["picture"], snap["picture_format"])
+
+        def draw_new_pictures(self):
+            """Fast timer: only pictures that are new; texts, captions and the empty state stay with refresh()."""
+            if not self._pics_visible:
+                return
+            try:
+                for n in self.pics:
+                    new = ctrl.latest_picture(n)
+                    if new is not None and new[1] is not None:
+                        self.draw_picture(n, *new)
+            except Exception as exc:      # the window must never crash
+                ctrl.note = "picture: %s" % _short(exc)
+
+        def draw_picture(self, n, seq, picture, fmt):
+            if self.shown.get(n) == seq:
+                return
+            self.shown[n] = seq
+            w, h, stride, data = picture
+            F = q.QImage.Format
+            img = q.QImage(data, w, h, stride, F.Format_RGB888 if fmt == "rgb888" else F.Format_Grayscale8)
+            if abs(h / w - self.pics[n].ratio()) > 0.003:           # (h is rounded: no new layout for a fraction of a pixel)
+                self.pics[n].set_ratio(h / w)
+                if not self.isMaximized() and not self.isFullScreen():
+                    q.QTimer.singleShot(0, self.fit)                # the first picture: no empty strip under it
+            self.pics[n].set_picture(q.QPixmap.fromImage(img))      # copies the pixels
 
         def make_settings_dialog(self):
             return SettingsDialog(self, ctrl.settings)
@@ -814,6 +852,7 @@ def build_window(ctrl: Controller):
 
         def closeEvent(self, event):
             self.timer.stop()
+            self.pic_timer.stop()
             event.accept()
 
     return Window()

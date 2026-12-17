@@ -361,6 +361,12 @@ The two Thorlabs cameras are replaced by two Logitech C920 USB webcams on the sa
   "Webcam" row ("webcam ACA0382F is not plugged in"); its node is not switched on and the other webcam still starts.
   A Thalamus that is already running is used as it is (nothing is resolved or set).
   Camera nodes are all nodes of type THORCAM, WEBCAM or FFMPEG in the chosen config.
+  **Pictures:** every frame of both cameras, in colour, 960 px wide each when the window opens; a larger (or maximized) window
+  shows them larger, up to 1280 px. Settings (restart the window after a change): `preview_mode` `"smooth"` (default) or
+  `"keyframes"` (about one grey picture per second, much less processor), `preview_fps` (smooth: 30 or more = every frame, less =
+  fewer pictures), `preview_max_fps` (keyframes per second; 0 = no pictures in both modes). Only the picture on this screen is
+  concerned: nothing here changes what is streamed or recorded. The laptop window keeps the grey picture on purpose (2026-12-17):
+  its processor is needed for recording.
 - **Laptop window** (`satellite_window.py`). New setting `satellite_node_prefix` (default `webcam`; `thorcam` for the
   old cameras) names the satellite nodes `<prefix>1`, `<prefix>2` (received as `sat_cam<i>`). Defaults: `serial`
   `ACA0382F`, `expected_fps` 30. "Camera serials (in order)" takes 1 to 4 serials of 6 to 12 letters or digits, no
