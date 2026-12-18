@@ -1,4 +1,4 @@
-import atexit
+import os
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -31,6 +31,9 @@ from PySide6.QtWidgets import (
     QFrame,
     QMessageBox,
     QFileDialog,
+    QGroupBox,
+    QSpinBox,
+    QFormLayout,
 )
 from PySide6.QtCore import QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -55,22 +58,48 @@ from backend.camera_registry import (
     parse_serials_env,
     select_cameras,
 )
-from backend.ni_control import (
-    NIDaqDO,
-    DOLine,
-    list_do_lines,
-    ni_output_enabled,
-    NI_DISABLED_MESSAGE,
-)
-from backend.pulse_manager import PulseManager
 from backend.preview_diagnostics import (
     AsyncDiagnosticsCsvLogger,
     PreviewDiagnosticsAccumulator,
 )
 from backend.power_status import assess_power_safety, read_power_status
+from backend.heartbeat_process import (
+    HeartbeatController,
+    HeartbeatError,
+    HeartbeatSettings,
+    read_header as read_heartbeat_header,
+    validate as validate_heartbeat_settings,
+)
+from backend.clock_server_status import (
+    ClockServerStatus,
+    client_count as clock_client_count,
+    default_script_path as default_clock_script_path,
+    run_status as run_clock_server_status,
+)
+from backend.heartbeat_log import HeartbeatLogReader
+from backend.heartbeat_status import (
+    error_first_line as heartbeat_error_first_line,
+    load_clock_script_path,
+    save_clock_script_path,
+    load_settings as load_heartbeat_settings,
+    save_settings as save_heartbeat_settings,
+    settings_from_fields as heartbeat_settings_from_fields,
+    status_for as heartbeat_status_for,
+    stop_summary as heartbeat_stop_summary,
+)
 from backend.power_policy import PowerPolicyState, next_power_action
 from backend.recording_warnings import RecordingWarningTracker, format_duration_s
 from backend.recording_paths import SessionPaths, resolve_output_dir
+from backend.gui_settings import (
+    ENV_BY_FIELD,
+    GuiSettings,
+    effective_env,
+    env_overrides,
+    load_gui_settings,
+    save_gui_settings,
+    validate_serials,
+)
+from backend.segment_policy import DEFAULT_SEGMENT_SECONDS, resolve_segment_seconds
 from backend.disk_guard import (
     assess_disk,
     estimate_bytes_per_hour,
@@ -108,8 +137,9 @@ from backend.sustained import SustainedCondition
 from gui.calibration_status import CalibrationStatusBar
 from gui.calibration_window import CalibrationWindow
 from gui.camera_preview import CameraPreviewTile, frame_to_qimage
+from gui.settings_dialog import SettingsDialog
+from gui.status_chips import StatusChip
 
-SYNC_WIDTH_RECORD = 0.100  # 100 ms
 
 # The "Compress recordings (MJPEG)" checkbox is pre-selected by
 # backend/compression_policy.py (one camera: MJPEG up to 30 fps; several cameras:
@@ -166,6 +196,23 @@ EXPERIMENT_LABELS = {
     ],
 }
 
+APP_TITLE = "SmartSleeve Recorder"
+RECORD_START_TEXT = "● Start recording"
+RECORD_STOP_TEXT = "■ Stop recording"
+ADJUST_PANEL_WIDTH = 280
+# The status chips, left to right: (key, title).
+CHIP_ORDER = (
+    ("cameras", "Cameras"),
+    ("microphone", "Microphone"),
+    ("heartbeat", "Heartbeat"),
+    ("clock", "Clock server"),
+    ("disk", "Disk"),
+    ("power", "Power"),
+    ("pose", "3D pose"),
+)
+_LEVEL_FROM_COLOR = {"green": "ok", "orange": "warn", "red": "bad", "grey": "off"}
+
+
 @dataclass
 class _SlotRuntime:
     """GUI-side state for one camera: its tile, diagnostics accumulator and CSV logger."""
@@ -219,28 +266,81 @@ def detect_camera():
 
 
 class MainWindow(QWidget):
-    def __init__(self):
+    # The Disk chip re-reads the free space of the output folder at most this often.
+    DISK_REFRESH_INTERVAL_S = 30.0
+
+    def __init__(self, settings_path=None):
         super().__init__()
 
-        self.setWindowTitle("Camera Preview")
+        # Settings > Recording values that used to be environment variables only. They are kept in
+        # ~/.sleeve/video_gui_settings.json (settings_path: another file, for tests); an environment
+        # variable set by the operator still wins (backend/gui_settings.py).
+        self._gui_settings_path = settings_path
+        self._gui_settings: GuiSettings = load_gui_settings(settings_path)
+        self._disk_state: tuple[str, str] = ("off", "Disk: checking…")
+        self._disk_detail_text = ""
+        self._disk_checked_at: float | None = None
+
+        self.setWindowTitle(APP_TITLE)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.resize(1200, 680)
 
-        # Make the window usable on smaller displays (Windows laptops):
-        # put all controls in a scrollable container so nothing is inaccessible.
-        root_layout = QVBoxLayout(self)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        root_layout.addWidget(scroll)
+        # Layout, top to bottom: title row, status chips (+ details), action bar,
+        # recording warning, main area (previews + "Adjust image" side panel), bottom bar.
+        # Settings live in their own non-modal window (gui/settings_dialog.py).
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 8)
+        layout.setSpacing(6)
 
-        content = QWidget()
-        scroll.setWidget(content)
-        layout = QVBoxLayout(content)
+        self.settings_dialog = SettingsDialog(self)
+
+        # --- Title row: name and the "recording" badge (shown while recording) ---
+        title_row = QHBoxLayout()
+        self.title_label = QLabel(APP_TITLE)
+        self.title_label.setStyleSheet("font-weight: 600; font-size: 14px;")
+        title_row.addWidget(self.title_label)
+        title_row.addStretch(1)
+        self.rec_indicator_label = QLabel("● REC 00:00:00")
+        self.rec_indicator_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.rec_indicator_label.setStyleSheet(self._rec_badge_style("#c62828"))
+        self.rec_indicator_label.setVisible(False)
+        title_row.addWidget(self.rec_indicator_label)
+        layout.addLayout(title_row)
+        self._rec_blink_on = True
+        self._rec_started_at: float | None = None
+        self._rec_session_paths: SessionPaths | None = None
+        self.rec_blink_timer = QTimer(self)
+        self.rec_blink_timer.setInterval(500)
+        self.rec_blink_timer.timeout.connect(self._toggle_rec_blink)
+
+        # --- Status chips: one per topic; a click shows that topic's detail widget below ---
+        self.status_chips: dict[str, StatusChip] = {}
+        self._chip_selected: str | None = None
+        self._chip_auto_shown: set[str] = set()
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(6)
+        for key, title in CHIP_ORDER:
+            chip = StatusChip(key)
+            chip.set_state("off", title)
+            chip.clicked.connect(lambda _checked=False, k=key: self._on_chip_clicked(k))
+            self.status_chips[key] = chip
+            chip_row.addWidget(chip)
+        chip_row.addStretch(1)
+        layout.addLayout(chip_row)
+
+        # Details area right under the chips: the existing detail widgets, one shown at a time.
+        self.chip_details_frame = QFrame()
+        self.chip_details_frame.setObjectName("chipDetailsFrame")
+        details_layout = QVBoxLayout(self.chip_details_frame)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        details_layout.setSpacing(0)
+        self.chip_details_frame.setVisible(False)
+        layout.addWidget(self.chip_details_frame)
 
         self.status_label = QLabel("Press the button to detect a camera.")
         self.status_label.setWordWrap(True)
-        layout.addWidget(self.status_label)
 
-        # --- Recording power safety (always visible, including while recording) ---
+        # --- Recording power safety (detail of the Power chip; always up to date, also while recording) ---
         self.power_status_frame = QFrame()
         self.power_status_frame.setObjectName("powerStatusFrame")
         power_status_layout = QHBoxLayout(self.power_status_frame)
@@ -252,7 +352,53 @@ class MainWindow(QWidget):
         self.open_power_settings_button.clicked.connect(self._open_power_settings)
         self.open_power_settings_button.setVisible(sys.platform.startswith("win"))
         power_status_layout.addWidget(self.open_power_settings_button)
-        layout.addWidget(self.power_status_frame)
+        self._power_level = "off"
+        # Detail of the Disk chip: folder, free space, estimated hours left, planned hours.
+        self.disk_detail_label = QLabel("Disk: checking…")
+        self.disk_detail_label.setObjectName("diskDetailLabel")
+        self.disk_detail_label.setWordWrap(True)
+        self.disk_detail_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.disk_detail_label.setStyleSheet(
+            "QLabel#diskDetailLabel { background: #f0f0f0; border: 1px solid #bbb;"
+            " border-radius: 4px; padding: 5px 8px; }"
+        )
+        # Heartbeat and clock-server strips (details of the Heartbeat / Clock server chips).
+        self._heartbeat_level = "off"
+        self._clock_level = "off"
+        self._clock_clients = None  # devices connected to the clock server (None: unknown)
+        self._preview_health_level = "ok"
+        self._build_heartbeat_strip(details_layout)
+
+        # --- Action bar ---
+        action_bar = QHBoxLayout()
+        action_bar.setSpacing(6)
+        self.detect_button = QPushButton("Detect cameras")
+        self.detect_button.clicked.connect(self.on_detect_clicked)
+        self.preview_button = QPushButton("Start preview")
+        self.preview_button.clicked.connect(self.on_preview_clicked)
+        self.record_button = QPushButton(RECORD_START_TEXT)
+        self.record_button.clicked.connect(self.on_record_clicked)
+        for b in (self.detect_button, self.preview_button, self.record_button, self.heartbeat_button):
+            action_bar.addWidget(b)
+        self.recording_info_label = QLabel("")
+        self.recording_info_label.setStyleSheet("color: #555;")
+        action_bar.addWidget(self.recording_info_label)
+        action_bar.addStretch(1)
+        self.adjust_image_button = QPushButton("Adjust image")
+        self.adjust_image_button.setCheckable(True)
+        self.adjust_image_button.clicked.connect(self._on_adjust_image_clicked)
+        self.calibrate_action_button = QPushButton("Calibrate…")
+        self.calibrate_action_button.setToolTip(
+            "Calibrate a camera, or set up the cameras for 3D for this session")
+        self.calibrate_action_button.setEnabled(False)
+        self.calibrate_action_button.clicked.connect(self._open_calibration_window)
+        self.settings_button = QPushButton("Settings…")
+        self.settings_button.clicked.connect(self.settings_dialog.show_raised)
+        for b in (self.adjust_image_button, self.calibrate_action_button, self.settings_button):
+            action_bar.addWidget(b)
+        layout.addLayout(action_bar)
+        # The transient status line, on its own line right under the action bar.
+        layout.addWidget(self.status_label)
 
         # --- Recording integrity warning (dismissible; reappears on new issues) ---
         self.recording_warning_frame = QFrame()
@@ -270,26 +416,8 @@ class MainWindow(QWidget):
         self.recording_warning_frame.setVisible(False)
         layout.addWidget(self.recording_warning_frame)
 
-        # --- Setup & options (hidden while recording) ---
-        self._setup_options_expanded = True
-        self.setup_options_toggle = QPushButton("▼ Setup & options")
-        self.setup_options_toggle.setStyleSheet(
-            "QPushButton { text-align: left; padding: 6px 8px; }"
-        )
-        self.setup_options_toggle.clicked.connect(self._on_setup_options_toggle)
-        layout.addWidget(self.setup_options_toggle)
-
-        self.setup_panel = QWidget()
-        setup_inner = QVBoxLayout(self.setup_panel)
-        setup_inner.setContentsMargins(0, 0, 0, 0)
-
-        self.detect_button = QPushButton("Detect camera")
-        self.detect_button.clicked.connect(self.on_detect_clicked)
-        setup_inner.addWidget(self.detect_button)
-
-        # --- Output folder (persists for this session only; set
-        # SLEEVE_VIDEO_GUI_OUTPUT_DIR to persist across launches -- there is
-        # no QSettings precedent in this repo) ---
+        # --- Settings > Recording: output folder, segment length, planned hours, cameras
+        # (saved in ~/.sleeve/video_gui_settings.json; an environment variable still wins) ---
         output_dir_row = QHBoxLayout()
         output_dir_row.addWidget(QLabel("Output folder"))
         self.output_dir_label = QLabel()
@@ -299,24 +427,62 @@ class MainWindow(QWidget):
         self.choose_output_dir_button = QPushButton("Browse…")
         self.choose_output_dir_button.clicked.connect(self.on_choose_output_dir_clicked)
         output_dir_row.addWidget(self.choose_output_dir_button)
-        setup_inner.addLayout(output_dir_row)
+        self.settings_dialog.add_layout("recording", output_dir_row)
+        self.output_dir_hint = self._make_settings_hint(
+            "Where recordings are written. Saved; takes effect at the next recording start."
+        )
+        self.settings_dialog.add_row("recording", self.output_dir_hint)
+        self._build_recording_setting_rows()
+        # --- Settings > Heartbeat ---
+        self.settings_dialog.add_row("heartbeat", self._build_heartbeat_group())
 
-        # --- Collapsible camera image tuning (Spinnaker GenICam) ---
-        self._camera_tuning_expanded = False
-        self.camera_tuning_toggle = QPushButton(
-            "▶ Camera image — exposure, gain, gamma, black level"
-        )
-        self.camera_tuning_toggle.setStyleSheet(
-            "QPushButton { text-align: left; padding: 6px 8px; }"
-        )
-        self.camera_tuning_toggle.clicked.connect(self._on_camera_tuning_toggle)
+        # --- "Adjust image" side panel (Spinnaker GenICam tuning), hidden until the button is pressed ---
+        self.adjust_panel = QFrame()
+        self.adjust_panel.setObjectName("adjustImagePanel")
+        self.adjust_panel.setFixedWidth(ADJUST_PANEL_WIDTH)
+        self.adjust_panel.setStyleSheet(
+            "QFrame#adjustImagePanel { border: 1px solid #ccc; border-radius: 4px; background: #fafafa; }")
+        adjust_outer = QVBoxLayout(self.adjust_panel)
+        adjust_outer.setContentsMargins(8, 6, 8, 6)
+        adjust_header = QHBoxLayout()
+        adjust_title = QLabel("Adjust image")
+        adjust_title.setStyleSheet("font-weight: 600; border: none;")
+        adjust_header.addWidget(adjust_title)
+        self.adjust_locked_note = QLabel("locked while recording")
+        self.adjust_locked_note.setStyleSheet("color: #b71c1c; font-size: 11px; border: none;")
+        self.adjust_locked_note.setVisible(False)
+        adjust_header.addWidget(self.adjust_locked_note)
+        adjust_header.addStretch(1)
+        self.adjust_close_button = QPushButton("✕")
+        self.adjust_close_button.setFixedSize(24, 24)
+        self.adjust_close_button.setToolTip("Close the Adjust image panel")
+        self.adjust_close_button.clicked.connect(lambda: self._set_adjust_panel_open(False))
+        adjust_header.addWidget(self.adjust_close_button)
+        adjust_outer.addLayout(adjust_header)
+        adjust_scroll = QScrollArea()
+        adjust_scroll.setWidgetResizable(True)
+        adjust_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        adjust_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        adjust_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        adjust_outer.addWidget(adjust_scroll, stretch=1)
+        # Everything inside is disabled as one piece while recording (the controls were not
+        # reachable then before either: the old setup panel was hidden), so each control keeps
+        # its own enabled state for when recording stops.
+        self.adjust_panel_body = QWidget()
+        self.adjust_panel_body.setObjectName("adjustPanelBody")
+        self.adjust_panel_body.setStyleSheet("QWidget#adjustPanelBody { background: transparent; }")
+        adjust_scroll.setWidget(self.adjust_panel_body)
+        setup_inner = QVBoxLayout(self.adjust_panel_body)
+        setup_inner.setContentsMargins(0, 0, 4, 0)
+
         # Which camera the controls below act on (shown only with several cameras).
         self.tuning_camera_row = QWidget()
-        tuning_camera_layout = QHBoxLayout(self.tuning_camera_row)
+        tuning_camera_layout = QVBoxLayout(self.tuning_camera_row)
         tuning_camera_layout.setContentsMargins(0, 0, 0, 0)
+        tuning_camera_layout.setSpacing(2)
         tuning_camera_layout.addWidget(QLabel("Adjust camera"))
         self.tuning_camera_combo = QComboBox()
-        tuning_camera_layout.addWidget(self.tuning_camera_combo, stretch=1)
+        tuning_camera_layout.addWidget(self.tuning_camera_combo)
         self.tuning_camera_combo.currentIndexChanged.connect(self._on_tuning_camera_changed)
         self.tuning_camera_row.setVisible(False)
         setup_inner.addWidget(self.tuning_camera_row)
@@ -324,8 +490,9 @@ class MainWindow(QWidget):
         # One-button auto setup (backend/auto_setup.py): exposure to the default, gain
         # from board A's white paper, on every camera. Board A must rest at its spot.
         auto_row = QWidget()
-        auto_layout = QHBoxLayout(auto_row)
+        auto_layout = QVBoxLayout(auto_row)
         auto_layout.setContentsMargins(0, 0, 0, 0)
+        auto_layout.setSpacing(2)
         self.auto_setup_button = QPushButton("Auto setup cameras")
         self.auto_setup_button.setToolTip(
             f"Exposure {DEFAULT_EXPOSURE_US / 1000:g} ms, auto exposure and auto gain off, then each camera's "
@@ -338,7 +505,7 @@ class MainWindow(QWidget):
         self.auto_setup_label = QLabel("")
         self.auto_setup_label.setWordWrap(True)
         self.auto_setup_label.setStyleSheet("color: #555; font-size: 11px;")
-        auto_layout.addWidget(self.auto_setup_label, stretch=1)
+        auto_layout.addWidget(self.auto_setup_label)
         setup_inner.addWidget(auto_row)
         self._auto_setup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="auto-setup")
         self._auto_setup_job: Future | None = None
@@ -346,14 +513,12 @@ class MainWindow(QWidget):
         self._auto_setup_timer.setInterval(200)
         self._auto_setup_timer.timeout.connect(self._poll_auto_setup)
 
-        setup_inner.addWidget(self.camera_tuning_toggle)
-
         self.camera_tuning_panel = QWidget()
         tuning_layout = QGridLayout(self.camera_tuning_panel)
-        tuning_layout.setContentsMargins(12, 4, 8, 4)
-        tuning_layout.setHorizontalSpacing(16)
+        tuning_layout.setContentsMargins(0, 4, 0, 4)
+        tuning_layout.setVerticalSpacing(6)
 
-        # Auto/manual mode for exposure and gain, side by side: this is what
+        # Auto/manual mode for exposure and gain: this is what
         # actually makes the sliders below stick. With ExposureAuto/GainAuto
         # left at the camera's default (typically "Continuous"), the sensor
         # re-writes ExposureTime/Gain on its own cycle and silently overrides
@@ -361,23 +526,25 @@ class MainWindow(QWidget):
         # nothing." Switching to "Off" here is what hands control to the
         # sliders.
         self._auto_mode_meta: dict[str, dict] = {}
-        for col, (title, nodename) in enumerate(
+        for i, (title, nodename) in enumerate(
             (("Exposure mode", "ExposureAuto"), ("Gain mode", "GainAuto"))
         ):
-            row = QHBoxLayout()
+            row = QVBoxLayout()
+            row.setSpacing(2)
             row.addWidget(QLabel(title))
             combo = QComboBox()
             combo.setEnabled(False)
-            row.addWidget(combo, stretch=1)
+            row.addWidget(combo)
             container = QWidget()
             container.setLayout(row)
-            tuning_layout.addWidget(container, 0, col)
+            row.setContentsMargins(0, 0, 0, 0)
+            tuning_layout.addWidget(container, i, 0)
             self._auto_mode_meta[nodename] = {"combo": combo}
             combo.currentTextChanged.connect(
                 lambda text, n=nodename: self._on_auto_mode_changed(n, text)
             )
 
-        # Sliders in two columns to keep the panel compact.
+        # One column: the panel is narrow.
         self._image_slider_resolution = 1000
         self._slider_meta: dict[str, dict] = {}
         slider_params = (
@@ -388,7 +555,6 @@ class MainWindow(QWidget):
         )
         for i, (title, nodename) in enumerate(slider_params):
             row = QHBoxLayout()
-            row.addWidget(QLabel(title))
             sl = QSlider(Qt.Orientation.Horizontal)
             sl.setRange(0, self._image_slider_resolution)
             sl.setEnabled(False)
@@ -405,26 +571,24 @@ class MainWindow(QWidget):
             row.addWidget(sl, stretch=1)
             row.addWidget(val_lbl)
 
+            container_layout = QVBoxLayout()
+            container_layout.setContentsMargins(0, 0, 0, 0)
+            container_layout.setSpacing(0)
+            container_layout.addWidget(QLabel(title))
+            container_layout.addLayout(row)
             # ExposureTime's usable range is bounded by the current frame
             # rate (get_exposure_time_limits), not the sensor's raw max --
             # explain that here, since otherwise "why did my range shrink"
             # is non-obvious.
             range_caption = None
             if nodename == "ExposureTime":
-                container_layout = QVBoxLayout()
-                container_layout.setContentsMargins(0, 0, 0, 0)
-                container_layout.setSpacing(0)
-                container_layout.addLayout(row)
                 range_caption = QLabel("")
                 range_caption.setWordWrap(True)
                 range_caption.setStyleSheet("color: #777; font-size: 10px;")
                 container_layout.addWidget(range_caption)
-                container = QWidget()
-                container.setLayout(container_layout)
-            else:
-                container = QWidget()
-                container.setLayout(row)
-            tuning_layout.addWidget(container, 1 + i // 2, i % 2)
+            container = QWidget()
+            container.setLayout(container_layout)
+            tuning_layout.addWidget(container, 2 + i, 0)
             self._slider_meta[nodename] = {
                 "slider": sl,
                 "label": val_lbl,
@@ -441,17 +605,18 @@ class MainWindow(QWidget):
                 lambda n=nodename: self._on_image_value_typed(n)
             )
 
-        hint_row = 1 + (len(slider_params) + 1) // 2
+        hint_row = 2 + len(slider_params)
         self.camera_tuning_hint = QLabel(
             "Start preview to enable these controls (requires Spinnaker / GenICam nodes)."
         )
         self.camera_tuning_hint.setWordWrap(True)
         self.camera_tuning_hint.setStyleSheet("color: #555; font-size: 11px;")
-        tuning_layout.addWidget(self.camera_tuning_hint, hint_row, 0, 1, 2)
-        self.camera_tuning_panel.setVisible(False)
+        tuning_layout.addWidget(self.camera_tuning_hint, hint_row, 0)
         setup_inner.addWidget(self.camera_tuning_panel)
+        setup_inner.addStretch(1)
+        self.adjust_panel.setVisible(False)
 
-        # --- Acquisition frame rate (fps) ---
+        # --- Settings > Recording: acquisition frame rate (fps) ---
         # Drives both the camera sensor rate and the AVI playback rate, so they
         # stay matched. Range/current are read from the camera once preview
         # starts; locked while recording to avoid changing capture speed mid-file.
@@ -498,44 +663,24 @@ class MainWindow(QWidget):
         fps_row.addWidget(self.compression_checkbox)
 
         fps_row.addStretch(1)
-        setup_inner.addLayout(fps_row)
+        self.settings_dialog.add_layout("recording", fps_row)
 
         self.frame_rate_hint = QLabel(
             "Start preview to read the camera's supported range and current rate."
         )
         self.frame_rate_hint.setWordWrap(True)
         self.frame_rate_hint.setStyleSheet("color: #555; font-size: 11px;")
-        setup_inner.addWidget(self.frame_rate_hint)
+        self.settings_dialog.add_row("recording", self.frame_rate_hint)
 
         self.compression_hint = QLabel(describe_policy(1))
         self.compression_hint.setWordWrap(True)
         self.compression_hint.setStyleSheet("color: #555; font-size: 11px;")
-        setup_inner.addWidget(self.compression_hint)
-
-        # --- Sync / NI-DAQ status ---
-        self.sync_label = QLabel("Sync not available — no DAQ connected")
-        setup_inner.addWidget(self.sync_label)
-
-        daq_row = QHBoxLayout()
-        self.daq_line_combo = QComboBox()
-        self.daq_line_combo.addItem("No lines detected", None)
-        self.daq_line_combo.setMinimumWidth(200)
-        daq_row.addWidget(self.daq_line_combo)
-
-        self.scan_daq_button = QPushButton("Scan")
-        self.scan_daq_button.clicked.connect(self.on_scan_daq_clicked)
-        daq_row.addWidget(self.scan_daq_button)
-
-        self.connect_daq_button = QPushButton("Connect")
-        self.connect_daq_button.setEnabled(False)
-        self.connect_daq_button.clicked.connect(self.on_connect_daq_clicked)
-        daq_row.addWidget(self.connect_daq_button)
-
-        setup_inner.addLayout(daq_row)
+        self.settings_dialog.add_row("recording", self.compression_hint)
 
         # --- Microphone (optional WAV alongside video) ---
+        # The status line is the detail of the Microphone chip; the device pickers are in Settings > Audio.
         self.audio_label = QLabel("Microphone: scan and choose a device, or leave as no audio.")
-        setup_inner.addWidget(self.audio_label)
+        self.audio_label.setWordWrap(True)
         audio_row = QHBoxLayout()
         self.audio_input_combo = QComboBox()
         self.audio_input_combo.setMinimumWidth(280)
@@ -543,11 +688,12 @@ class MainWindow(QWidget):
         self.audio_input_combo.currentIndexChanged.connect(
             self._on_audio_input_device_changed
         )
-        audio_row.addWidget(self.audio_input_combo)
+        audio_row.addWidget(QLabel("Microphone"))
+        audio_row.addWidget(self.audio_input_combo, stretch=1)
         self.scan_audio_button = QPushButton("Scan")
         self.scan_audio_button.clicked.connect(self.on_scan_audio_clicked)
         audio_row.addWidget(self.scan_audio_button)
-        setup_inner.addLayout(audio_row)
+        self.settings_dialog.add_layout("audio", audio_row)
 
         self.audio_monitor_checkbox = QCheckBox(
             "Hear live mic in headphones (Preview mic + recording; avoids speaker feedback)"
@@ -559,106 +705,50 @@ class MainWindow(QWidget):
         monitor_preview_row = QHBoxLayout()
         monitor_preview_row.addWidget(self.audio_monitor_checkbox, stretch=1)
         monitor_preview_row.addWidget(self.mic_preview_button)
-        setup_inner.addLayout(monitor_preview_row)
+        self.settings_dialog.add_layout("audio", monitor_preview_row)
 
         output_row = QHBoxLayout()
-        output_row.addWidget(QLabel("Audio Output"))
+        output_row.addWidget(QLabel("Audio output"))
         self.audio_output_combo = QComboBox()
         self.audio_output_combo.setMinimumWidth(280)
         self.audio_output_combo.addItem("Default output", None)
         self.audio_output_combo.currentIndexChanged.connect(
             self._on_audio_output_device_changed
         )
-        output_row.addWidget(self.audio_output_combo)
+        output_row.addWidget(self.audio_output_combo, stretch=1)
         self.scan_output_button = QPushButton("Scan")
         self.scan_output_button.clicked.connect(self.on_scan_output_clicked)
         output_row.addWidget(self.scan_output_button)
-        setup_inner.addLayout(output_row)
+        self.settings_dialog.add_layout("audio", output_row)
 
-        layout.addWidget(self.setup_panel)
+        # --- Settings > Power: the same status text as the Power chip's detail, plus the OS settings button ---
+        self.settings_power_label = QLabel("Power safety: checking…")
+        self.settings_power_label.setWordWrap(True)
+        self.settings_dialog.add_row("power", self.settings_power_label)
+        self.settings_open_power_button = QPushButton("Open Power Settings")
+        self.settings_open_power_button.clicked.connect(self._open_power_settings)
+        self.settings_open_power_button.setVisible(sys.platform.startswith("win"))
+        self.settings_dialog.add_row("power", self.settings_open_power_button)
 
-        # --- Session bar (always visible): transport, level, ADL — stays compact while recording ---
-        self.session_bar = QWidget()
-        session_layout = QVBoxLayout(self.session_bar)
-        session_layout.setContentsMargins(0, 4, 0, 0)
-        session_layout.setSpacing(6)
-
-        # Large blinking "recording" cue — hard to miss even from across the room.
-        self.rec_indicator_label = QLabel("● RECORDING")
-        self.rec_indicator_label.setAlignment(Qt.AlignCenter)
-        self.rec_indicator_label.setStyleSheet(
-            "QLabel { color: white; background-color: #c62828; border-radius: 4px;"
-            " font-size: 20px; font-weight: bold; padding: 6px; }"
-        )
-        self.rec_indicator_label.setVisible(False)
-        session_layout.addWidget(self.rec_indicator_label)
-        self._rec_blink_on = True
-        self.rec_blink_timer = QTimer(self)
-        self.rec_blink_timer.setInterval(600)
-        self.rec_blink_timer.timeout.connect(self._toggle_rec_blink)
-
-        self.preview_button = QPushButton("Start Preview")
-        self.preview_button.clicked.connect(self.on_preview_clicked)
-
-        self.record_button = QPushButton("Start Recording")
-        self.record_button.clicked.connect(self.on_record_clicked)
-
-        self.sync_button = QPushButton("Sync Pulse")
-        self.sync_button.setEnabled(False)
-        self.sync_button.clicked.connect(self.on_sync_pulse_clicked)
-
-        controls_row = QHBoxLayout()
-        controls_row.addWidget(self.preview_button)
-        controls_row.addWidget(self.record_button)
-        controls_row.addWidget(self.sync_button)
-        session_layout.addLayout(controls_row)
-
-        level_row = QHBoxLayout()
-        level_row.addWidget(QLabel("Mic level"))
-        self.audio_level_bar = QProgressBar()
-        self.audio_level_bar.setRange(0, 100)
-        self.audio_level_bar.setValue(0)
-        self.audio_level_bar.setTextVisible(False)
-        self.audio_level_bar.setFixedHeight(14)
-        self.audio_level_bar.setStyleSheet(
-            "QProgressBar { border: 1px solid #888; border-radius: 3px; background: #e8e8e8; }"
-            "QProgressBar::chunk { background-color: #2e7d32; border-radius: 2px; }"
-        )
-        level_row.addWidget(self.audio_level_bar, stretch=1)
-        session_layout.addLayout(level_row)
-
-        # Disable DAQ controls on non-Windows
-        if not sys.platform.startswith("win"):
-            self.scan_daq_button.setEnabled(False)
-            self.connect_daq_button.setEnabled(False)
-            self.sync_label.setText("Sync not available on this OS")
-
-        # Handle to the DAQ controller (set on connect)
-        self.daq = None
-        self.pulse_manager = None
-        self._session_audio: SessionAudioRecorder | None = None
-        self._mic_preview: MicLevelPreview | None = None
-        self._mic_preview_active = False
-
-        self.mic_level_timer = QTimer(self)
-        self.mic_level_timer.timeout.connect(self._update_mic_level_bar)
-        self.mic_level_timer.start(50)
-
-        # --- Image preview: one tile per detected camera (stretches between
-        # setup and session bar). Before Detect there is a single empty tile. ---
+        # --- Main area: image previews (stretch) and, on the right, the Adjust image panel ---
+        # One tile per detected camera. Before Detect there is a single empty tile.
+        main_area = QHBoxLayout()
+        main_area.setSpacing(8)
         self.preview_area = QWidget()
         self.preview_layout = QHBoxLayout(self.preview_area)
         self.preview_layout.setContentsMargins(0, 0, 0, 0)
         self.preview_layout.addWidget(CameraPreviewTile())
-        layout.addWidget(self.preview_area, stretch=1)
+        main_area.addWidget(self.preview_area, stretch=1)
+        main_area.addWidget(self.adjust_panel)
+        layout.addLayout(main_area, stretch=1)
 
+        # Detail of the Cameras chip.
         self.preview_health_label = QLabel("Preview pipeline: waiting for preview")
         self.preview_health_label.setStyleSheet("color: #555; font-size: 11px;")
         self.preview_health_label.setWordWrap(True)  # two cameras' status can be long
-        self.preview_health_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        layout.addWidget(self.preview_health_label)
+        self.preview_health_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
-        # --- 3D calibration status (informational; never blocks recording) ---
+        # --- 3D calibration status (informational; never blocks recording); detail of the 3D pose chip ---
         self._calibration_store = CalibrationStore(default_calibration_dir())
         self._cameras_detected_at: datetime | None = None
         # Filled by the Calibration window's live fixed-board check: serial ->
@@ -679,50 +769,101 @@ class MainWindow(QWidget):
         self.reference_timer.start(int(REFERENCE_CHECK_INTERVAL_S * 1000))
         self.calibration_bar = CalibrationStatusBar()
         self.calibration_bar.calibrate_button.clicked.connect(self._open_calibration_window)
-        layout.addWidget(self.calibration_bar)
 
-        # --- ADL label strip (session bar) ---
+        # Which widget each chip shows in the details area.
+        self._chip_detail_widgets = {
+            "cameras": self.preview_health_label,
+            "microphone": self.audio_label,
+            "heartbeat": self.heartbeat_frame,
+            "clock": self.clock_frame,
+            "disk": self.disk_detail_label,
+            "power": self.power_status_frame,
+            "pose": self.calibration_bar,
+        }
+        for widget in self._chip_detail_widgets.values():
+            widget.setVisible(False)
+            if details_layout.indexOf(widget) < 0:  # the heartbeat / clock frames are already in it
+                details_layout.addWidget(widget)
+
+        # --- Bottom bar: mic level, experiment / ADL, label buttons and feedback ---
         self._label_frame_base_style = (
             "QFrame#labelMarkerFrame { border: 1px solid #bbb; border-radius: 4px; "
-            "padding: 4px 8px; background: #f0f0f0; }"
+            "padding: 2px 8px; background: #f0f0f0; }"
         )
-        self.label_marker_frame = QFrame()
-        self.label_marker_frame.setObjectName("labelMarkerFrame")
-        self.label_marker_frame.setStyleSheet(self._label_frame_base_style)
-        self.label_marker_frame.setMaximumHeight(40)
-        marker_layout = QHBoxLayout(self.label_marker_frame)
-        marker_layout.setContentsMargins(6, 2, 6, 2)
-        self.label_last_event = QLabel("—")
-        self.label_last_event.setStyleSheet("font-weight: 600;")
-        self.label_last_event.setWordWrap(False)
-        marker_layout.addWidget(self.label_last_event, stretch=1)
-        session_layout.addWidget(self.label_marker_frame)
+        bottom_bar = QHBoxLayout()
+        bottom_bar.setSpacing(6)
+        bottom_bar.addWidget(QLabel("Mic"))
+        self.audio_level_bar = QProgressBar()
+        self.audio_level_bar.setRange(0, 100)
+        self.audio_level_bar.setValue(0)
+        self.audio_level_bar.setTextVisible(False)
+        self.audio_level_bar.setFixedHeight(14)
+        self.audio_level_bar.setFixedWidth(90)
+        self.audio_level_bar.setStyleSheet(
+            "QProgressBar { border: 1px solid #888; border-radius: 3px; background: #e8e8e8; }"
+            "QProgressBar::chunk { background-color: #2e7d32; border-radius: 2px; }"
+        )
+        bottom_bar.addWidget(self.audio_level_bar)
+
+        self._session_audio: SessionAudioRecorder | None = None
+        self._mic_preview: MicLevelPreview | None = None
+        self._mic_preview_active = False
+
+        self.mic_level_timer = QTimer(self)
+        self.mic_level_timer.timeout.connect(self._update_mic_level_bar)
+        self.mic_level_timer.start(50)
 
         # Label-pair feedback is kept per label, so changing the dropdown shows
         # the completed-pair count for that specific label.
         self._label_pair_counts: dict[int, int] = {}
         self._open_label_ids: set[int] = set()
 
-        adl_row = QHBoxLayout()
         self.experiment_dropdown = QComboBox()
         for experiment_name in EXPERIMENT_LABELS:
             self.experiment_dropdown.addItem(experiment_name)
         self.experiment_dropdown.currentIndexChanged.connect(self.on_experiment_changed)
-        adl_row.addWidget(self.experiment_dropdown)
+        bottom_bar.addWidget(self.experiment_dropdown)
 
         self.adl_dropdown = QComboBox()
         self.adl_dropdown.currentIndexChanged.connect(self._update_label_pair_counter)
-        adl_row.addWidget(self.adl_dropdown)
+        bottom_bar.addWidget(self.adl_dropdown)
+
+        # Same action as the S / E keys (keyPressEvent): only while recording.
+        self.start_label_button = QPushButton("Start label (S)")
+        self.start_label_button.clicked.connect(lambda: self._log_label_event("label_start"))
+        self.end_label_button = QPushButton("End label (E)")
+        self.end_label_button.clicked.connect(lambda: self._log_label_event("label_end"))
+        for b in (self.start_label_button, self.end_label_button):
+            b.setEnabled(False)
+            bottom_bar.addWidget(b)
+
         self.label_pair_counter = QLabel("Completed pairs: 0")
         self.label_pair_counter.setStyleSheet("font-weight: 600;")
         self.label_pair_counter.setToolTip(
             "Number of completed start/end pairs for the selected label in this recording."
         )
-        adl_row.addWidget(self.label_pair_counter)
+        bottom_bar.addWidget(self.label_pair_counter)
         self._populate_label_dropdown(self.experiment_dropdown.currentText())
-        session_layout.addLayout(adl_row)
 
-        layout.addWidget(self.session_bar)
+        # ADL label strip: the last label event (flashes on S / E).
+        self.label_marker_frame = QFrame()
+        self.label_marker_frame.setObjectName("labelMarkerFrame")
+        self.label_marker_frame.setStyleSheet(self._label_frame_base_style)
+        self.label_marker_frame.setMaximumHeight(32)
+        marker_layout = QHBoxLayout(self.label_marker_frame)
+        marker_layout.setContentsMargins(6, 0, 6, 0)
+        self.label_last_event = QLabel("—")
+        self.label_last_event.setStyleSheet("font-weight: 600;")
+        self.label_last_event.setWordWrap(False)
+        marker_layout.addWidget(self.label_last_event, stretch=1)
+        bottom_bar.addWidget(self.label_marker_frame, stretch=1)
+        layout.addLayout(bottom_bar)
+
+        # The S / E keys go to the window: clicks on the bar's controls must not take keyboard focus
+        # (a focused dropdown would use S / E for type-to-search instead).
+        for w in (self.experiment_dropdown, self.adl_dropdown, self.start_label_button,
+                  self.end_label_button):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         # --- Cameras: Detect builds one CameraController per camera, grouped. ---
         # Inert until then; it only keeps accessors like self.camera safe to
@@ -737,10 +878,9 @@ class MainWindow(QWidget):
 
         self._recording_warnings = RecordingWarningTracker()
 
-        # Output folder: None means "let resolve_output_dir() pick" (env
-        # var, then cwd). Set by on_choose_output_dir_clicked; not
-        # persisted across launches -- use SLEEVE_VIDEO_GUI_OUTPUT_DIR for
-        # that.
+        # Output folder: None means "let resolve_output_dir() pick" (the environment variable, else
+        # the saved Settings value, else the working folder). Set by on_choose_output_dir_clicked,
+        # which also saves it (so the saved value is what a later launch picks up).
         self._configured_output_dir: str | None = None
         self._refresh_output_dir_label()
         self.preview_diagnostics_timer = QTimer(self)
@@ -764,9 +904,10 @@ class MainWindow(QWidget):
         self.power_status_timer.timeout.connect(self._refresh_power_status)
         self.power_status_timer.start(500)
         self._refresh_power_status()
-
-        # count manual sync pulses during a run
-        self.manual_sync_count = 0
+        self.disk_status_timer = QTimer(self)
+        self.disk_status_timer.timeout.connect(self._refresh_disk_status)
+        self.disk_status_timer.start(int(self.DISK_REFRESH_INTERVAL_S * 1000))
+        self._init_heartbeat()
 
     def on_scan_audio_clicked(self):
         """List host audio input devices (external mic, etc.)."""
@@ -816,39 +957,39 @@ class MainWindow(QWidget):
         if self.state == AppState.IDLE:
             self.detect_button.setEnabled(True)
             self.preview_button.setEnabled(False)
-            self.preview_button.setText("Start Preview")
+            self.preview_button.setText("Start preview")
             self.record_button.setEnabled(False)
-            self.record_button.setText("Start Recording")
+            self.record_button.setText(RECORD_START_TEXT)
 
         elif self.state == AppState.CAMERA_DETECTED:
             self.detect_button.setEnabled(True)
             self.preview_button.setEnabled(True)
-            self.preview_button.setText("Start Preview")
+            self.preview_button.setText("Start preview")
             self.record_button.setEnabled(False)
-            self.record_button.setText("Start Recording")
+            self.record_button.setText(RECORD_START_TEXT)
 
         elif self.state == AppState.PREVIEWING:
             self.detect_button.setEnabled(False)
-            self.preview_button.setText("Stop Preview")
+            self.preview_button.setText("Stop preview")
             if self._power_paused:
                 # Stopping preview here would drop state to CAMERA_DETECTED,
                 # and auto-resume only fires from PREVIEWING -- an accidental
                 # click would silently strand the run with no way to resume.
                 self.preview_button.setEnabled(False)
                 self.record_button.setEnabled(False)
-                self.record_button.setText("Paused for power safety — resuming automatically")
+                self.record_button.setText("Paused for power — resuming")
             else:
                 self.preview_button.setEnabled(True)
                 self.record_button.setEnabled(True)
-                self.record_button.setText("Start Recording")
+                self.record_button.setText(RECORD_START_TEXT)
 
         elif self.state == AppState.RECORDING:
             self.detect_button.setEnabled(False)
             # While recording, keep preview button disabled
             self.preview_button.setEnabled(False)
-            self.preview_button.setText("Stop Preview")
+            self.preview_button.setText("Stop preview")
             self.record_button.setEnabled(True)
-            self.record_button.setText("Stop Recording")
+            self.record_button.setText(RECORD_STOP_TEXT)
             self._stop_mic_preview()
             self.audio_input_combo.setEnabled(False)
             self.scan_audio_button.setEnabled(False)
@@ -878,9 +1019,12 @@ class MainWindow(QWidget):
         self._update_frame_rate_widget_enabled()
         self._update_recording_chrome()
         self._apply_power_safety_to_controls()
-        self.calibration_bar.calibrate_button.setEnabled(
+        can_calibrate = (
             self.cameras is not None and self.state in (AppState.CAMERA_DETECTED, AppState.PREVIEWING)
         )
+        self.calibration_bar.calibrate_button.setEnabled(can_calibrate)
+        self.calibrate_action_button.setEnabled(can_calibrate)  # mirrors the 3D pose bar's button
+        self._refresh_disk_status(force=True)  # also updates the chips
 
     def _open_power_settings(self) -> None:
         """Open Windows Power & battery settings without changing them."""
@@ -921,14 +1065,21 @@ class MainWindow(QWidget):
                 background, foreground = colors.get(
                     keepalive_assessment.level, colors["neutral"]
                 )
+        # Chip level from the colour pair chosen above (the same state the frame shows).
+        self._power_level = {
+            colors["safe"]: "ok", colors["warning"]: "warn", colors["danger"]: "bad",
+        }.get((background, foreground), "off")
         self.power_status_label.setText(text)
         self.power_status_label.setToolTip(tooltip)
+        self.settings_power_label.setText(text)
+        self.settings_power_label.setToolTip(tooltip)
         self.power_status_frame.setStyleSheet(
             "QFrame#powerStatusFrame {"
             f" background: {background}; border: 1px solid {foreground};"
             " border-radius: 4px; }"
             f"QLabel {{ color: {foreground}; font-weight: 600; }}"
         )
+        self._update_status_chips()
 
     def _apply_power_safety_to_controls(self) -> None:
         """Gate recording starts without disabling the active Stop button."""
@@ -1019,19 +1170,235 @@ class MainWindow(QWidget):
         )
         return choice == QMessageBox.StandardButton.Yes
 
+    # ------------------------------------------------------------------
+    # Settings > Recording: values saved in ~/.sleeve/video_gui_settings.json
+    # ------------------------------------------------------------------
+    def _effective_env(self) -> dict:
+        """The mapping handed to every resolver: the real environment plus the saved Settings values
+        (an environment variable set by the operator wins over the saved value)."""
+        return effective_env(self._gui_settings)
+
+    @staticmethod
+    def _make_settings_hint(text: str) -> QLabel:
+        hint = QLabel(text)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #777; font-size: 11px;")
+        return hint
+
+    def _save_gui_settings(self) -> None:
+        try:
+            save_gui_settings(self._gui_settings, self._gui_settings_path)
+        except OSError as exc:
+            self.status_label.setText(f"Could not save the settings: {exc}")
+        self._refresh_disk_status(force=True)  # planned hours / output folder feed the Disk chip
+
+    def _build_recording_setting_rows(self) -> None:
+        saved = self._gui_settings
+        env_set = env_overrides()
+
+        def env_note(field: str) -> str:
+            name = ENV_BY_FIELD[field]
+            return f"set by environment variable {name} (= {os.environ.get(name, '').strip()!r})"
+
+        # Segment length
+        seg_row = QHBoxLayout()
+        seg_row.addWidget(QLabel("Segment length"))
+        self.segment_seconds_spin = QDoubleSpinBox()
+        self.segment_seconds_spin.setDecimals(0)
+        self.segment_seconds_spin.setRange(60, 7200)
+        self.segment_seconds_spin.setSingleStep(60)
+        self.segment_seconds_spin.setSuffix(" s")
+        self.segment_seconds_spin.setValue(saved.segment_seconds or DEFAULT_SEGMENT_SECONDS)
+        seg_row.addWidget(self.segment_seconds_spin)
+        seg_row.addStretch(1)
+        self.settings_dialog.add_layout("recording", seg_row)
+        self.segment_seconds_hint = self._make_settings_hint(
+            "Length of each video file (default 900 s). Takes effect at the next recording start."
+        )
+        self.settings_dialog.add_row("recording", self.segment_seconds_hint)
+        if ENV_BY_FIELD["segment_seconds"] in env_set:
+            self.segment_seconds_spin.setDecimals(3)
+            self.segment_seconds_spin.setRange(0.001, 1_000_000)
+            self.segment_seconds_spin.setValue(resolve_segment_seconds(env=os.environ))
+            self.segment_seconds_spin.setReadOnly(True)
+            self.segment_seconds_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            self.segment_seconds_hint.setText(env_note("segment_seconds"))
+        else:
+            self.segment_seconds_spin.valueChanged.connect(self._on_segment_seconds_changed)
+
+        # Planned hours
+        planned_row = QHBoxLayout()
+        planned_row.addWidget(QLabel("Planned hours"))
+        self.planned_hours_spin = QDoubleSpinBox()
+        self.planned_hours_spin.setDecimals(1)
+        self.planned_hours_spin.setRange(0, 100_000)
+        self.planned_hours_spin.setSingleStep(1)
+        self.planned_hours_spin.setSuffix(" h")
+        self.planned_hours_spin.setSpecialValueText("none")
+        self.planned_hours_spin.setValue(saved.planned_hours or 0)
+        planned_row.addWidget(self.planned_hours_spin)
+        planned_row.addStretch(1)
+        self.settings_dialog.add_layout("recording", planned_row)
+        self.planned_hours_hint = self._make_settings_hint(
+            "How long you plan to record; the disk check warns when free space will not cover it "
+            "('none' = no check). Takes effect at the next recording start and on the Disk chip."
+        )
+        self.settings_dialog.add_row("recording", self.planned_hours_hint)
+        if ENV_BY_FIELD["planned_hours"] in env_set:
+            self.planned_hours_spin.setValue(resolve_planned_hours(env=os.environ) or 0)
+            self.planned_hours_spin.setReadOnly(True)
+            self.planned_hours_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            self.planned_hours_hint.setText(env_note("planned_hours"))
+        else:
+            self.planned_hours_spin.valueChanged.connect(self._on_planned_hours_changed)
+
+        # FLIR cameras on this laptop (serials, in order). The satellite webcams are set in the
+        # satellite window (satellite/satellite_window.py), not here.
+        cams_row = QHBoxLayout()
+        cams_row.addWidget(QLabel("FLIR cameras (serials, in order)"))
+        self.camera_serials_edit = QLineEdit(saved.camera_serials)
+        self.camera_serials_edit.setPlaceholderText("all connected FLIR cameras, lowest serial first")
+        cams_row.addWidget(self.camera_serials_edit, stretch=1)
+        self.settings_dialog.add_layout("recording", cams_row)
+        self.camera_serials_error = QLabel("")
+        self.camera_serials_error.setWordWrap(True)
+        self.camera_serials_error.setStyleSheet("color: #b71c1c; font-size: 11px; font-weight: 600;")
+        self.camera_serials_error.setVisible(False)
+        self.settings_dialog.add_row("recording", self.camera_serials_error)
+        self.camera_serials_hint = self._make_settings_hint(
+            "Serial numbers of this laptop's FLIR cameras to record, in this order (e.g. 26134271, 23227865); "
+            "empty = all connected FLIR cameras. Takes effect at the next Detect. "
+            "The satellite webcams are not set here: use Settings… in the satellite window "
+            "(python satellite\\satellite_window.py)."
+        )
+        self.settings_dialog.add_row("recording", self.camera_serials_hint)
+        if ENV_BY_FIELD["camera_serials"] in env_set:
+            self.camera_serials_edit.setText(os.environ.get(ENV_BY_FIELD["camera_serials"], "").strip())
+            self.camera_serials_edit.setReadOnly(True)
+            self.camera_serials_hint.setText(env_note("camera_serials"))
+        else:
+            self.camera_serials_edit.textChanged.connect(self._validate_camera_serials_text)
+            self.camera_serials_edit.editingFinished.connect(self._on_camera_serials_edited)
+
+        if ENV_BY_FIELD["output_dir"] in env_set:
+            # Browse… stays usable, as before this Settings window: the environment variable
+            # gives the folder at launch, a Browse… choice overrides it until the app closes.
+            self.output_dir_hint.setText(
+                env_note("output_dir") + " at launch; Browse… overrides it until the app closes."
+            )
+
+    def _on_segment_seconds_changed(self, value: float) -> None:
+        self._gui_settings.segment_seconds = float(value)
+        self._save_gui_settings()
+
+    def _on_planned_hours_changed(self, value: float) -> None:
+        self._gui_settings.planned_hours = float(value) if value > 0 else None
+        self._save_gui_settings()
+
+    def _validate_camera_serials_text(self, text: str) -> bool:
+        ok = validate_serials(text)
+        self.camera_serials_error.setText(
+            "" if ok else "FLIR serial numbers: digits only, separated by commas or spaces. Not saved. "
+            "(Satellite webcam serials go in the satellite window.)"
+        )
+        self.camera_serials_error.setVisible(not ok)
+        return ok
+
+    def _on_camera_serials_edited(self) -> None:
+        text = self.camera_serials_edit.text()
+        if not self._validate_camera_serials_text(text):
+            return  # shown in red, nothing saved
+        self._gui_settings.camera_serials = text.strip()
+        self._save_gui_settings()
+
     def on_choose_output_dir_clicked(self) -> None:
-        current = self._configured_output_dir or str(resolve_output_dir(create=False))
+        current = self._configured_output_dir or str(
+            resolve_output_dir(env=self._effective_env(), create=False)
+        )
         chosen = QFileDialog.getExistingDirectory(self, "Choose output folder", current)
         if chosen:
             self._configured_output_dir = chosen
+            self._gui_settings.output_dir = chosen
             self._refresh_output_dir_label()
+            self._save_gui_settings()
+
+    def _current_output_dir(self) -> Path:
+        """Where a recording would land (nothing is created)."""
+        return resolve_output_dir(
+            explicit=self._configured_output_dir, env=self._effective_env(), create=False
+        )
 
     def _refresh_output_dir_label(self) -> None:
         # create=False: just show where a recording would land, without
         # side-effecting the filesystem merely by displaying it.
-        shown = self._configured_output_dir or str(resolve_output_dir(create=False))
+        shown = str(self._current_output_dir())
         self.output_dir_label.setText(shown)
         self.output_dir_label.setToolTip(shown)
+        self._refresh_disk_status(force=True)
+
+    # ------------------------------------------------------------------
+    # Disk chip: free space of the output folder's drive (shutil.disk_usage only, no folder scan)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _gb_text(n_bytes: float) -> str:
+        gb = n_bytes / 1e9
+        return f"{gb / 1000:.1f} TB" if gb >= 1000 else f"{gb:.0f} GB"
+
+    def _refresh_disk_status(self, force: bool = False) -> None:
+        """Re-read the free space (at most every DISK_REFRESH_INTERVAL_S unless forced) and update the chip."""
+        if not hasattr(self, "disk_detail_label") or not hasattr(self, "cameras"):
+            return
+        now = time.monotonic()
+        last = self._disk_checked_at
+        if not force and last is not None and now - last < self.DISK_REFRESH_INTERVAL_S:
+            return
+        self._disk_checked_at = now
+        recording = getattr(self, "state", None) == AppState.RECORDING
+        out_dir = self._current_output_dir()
+        planned = resolve_planned_hours(env=self._effective_env())
+        planned_text = (
+            f"{planned:g} h" if planned is not None else "not set (no planned-hours check)"
+        )
+        lines = [f"Output folder: {out_dir}"]
+        probe = out_dir
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            if not probe.exists():
+                raise FileNotFoundError(f"{out_dir} (and its drive) cannot be reached")
+            sample = sample_disk_usage(probe, at_s=now)
+        except OSError as exc:
+            self._disk_state = ("off", "Disk: unavailable")
+            lines += [f"Free space: cannot be read ({exc})", f"Planned hours: {planned_text}"]
+        else:
+            if probe != out_dir:
+                lines.append(f"(the folder does not exist yet; the space of {probe} is shown)")
+            # Until a camera's frame size is readable (it is, once the preview runs) there is no write
+            # rate to project: only the hard floor counts, and no hours are shown.
+            rates = [r for r in (s.controller.get_stream_rate() for s in self._slots()) if r is not None]
+            rate = estimate_bytes_per_hour(rates) if rates else 0
+            verdict = assess_disk(sample, bytes_per_hour=rate, planned_hours=planned)
+            level = {"safe": "ok", "warning": "warn", "danger": "bad"}[verdict.level]
+            text = f"Disk: {self._gb_text(sample.free_bytes)} free"
+            if recording and rate > 0:
+                text += f" · ~{verdict.hours_remaining:.1f} h left"
+            self._disk_state = (level, text)
+            lines.append(
+                f"Free space: {self._gb_text(sample.free_bytes)} of {self._gb_text(sample.total_bytes)}"
+            )
+            if rate > 0:
+                lines.append(
+                    f"Estimated time left: ~{verdict.hours_remaining:.1f} h "
+                    f"(at the estimated write rate of {self._gb_text(rate)}/h)"
+                )
+            else:
+                lines.append("Estimated time left: unknown until a camera is detected")
+            lines.append(f"Planned hours: {planned_text} (Settings > Recording)")
+            if verdict.level != "safe":
+                lines.append(verdict.reason)
+        self._disk_detail_text = "\n".join(lines)
+        self.disk_detail_label.setText(self._disk_detail_text)
+        self._update_status_chips()
 
     def _estimated_bytes_per_hour(self) -> int:
         """Sum of every camera's real frame size x fps (default rate if none is readable)."""
@@ -1062,7 +1429,7 @@ class MainWindow(QWidget):
         verdict = assess_disk(
             sample,
             bytes_per_hour=self._estimated_bytes_per_hour(),
-            planned_hours=resolve_planned_hours(),
+            planned_hours=resolve_planned_hours(env=self._effective_env()),
         )
         if verdict.recording_blocked:
             if not bypass_confirmation:
@@ -1085,55 +1452,206 @@ class MainWindow(QWidget):
             return choice == QMessageBox.StandardButton.Yes
         return True
 
-    def _refresh_setup_options_toggle_text(self) -> None:
-        if not hasattr(self, "setup_options_toggle"):
-            return
-        arrow = "▼" if self._setup_options_expanded else "▶"
-        self.setup_options_toggle.setText(f"{arrow} Setup & options")
+    # ------------------------------------------------------------------
+    # Window chrome: title, recording badge, read-only Settings, Adjust image panel
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _rec_badge_style(background: str) -> str:
+        return (
+            "QLabel { color: white; background-color: %s; border-radius: 9px;"
+            " font-size: 13px; font-weight: bold; padding: 2px 10px; }" % background
+        )
 
-    def _on_setup_options_toggle(self) -> None:
+    def _rec_elapsed_text(self) -> str:
+        started = self._rec_started_at
+        seconds = int(max(0.0, time.monotonic() - started)) if started is not None else 0
+        return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+    def _update_window_title(self) -> None:
+        """The one place that sets the title: idle, recording (with elapsed time) or paused for power."""
         if self.state == AppState.RECORDING:
+            title = f"● REC {self._rec_elapsed_text()} — {APP_TITLE}"
+        elif self._power_paused:
+            title = f"{APP_TITLE} — Paused for power safety"
+        else:
+            title = APP_TITLE
+        if self.windowTitle() != title:
+            self.setWindowTitle(title)
+
+    def _recording_size_bytes(self) -> int:
+        """Bytes written so far by this session's files (video segments, wav, sidecars)."""
+        paths = self._rec_session_paths
+        if paths is None:
+            return 0
+        total = 0
+        for folder in (paths.output_dir, paths.incomplete_dir):
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.name.startswith(paths.basename) and entry.is_file():
+                            # os.stat, not entry.stat(): on Windows the directory entry's size
+                            # of a file still open for writing can lag behind.
+                            try:
+                                total += os.stat(entry.path).st_size
+                            except OSError:
+                                pass
+            except OSError:
+                continue
+        return total
+
+    # The size scan runs on the GUI thread and the output folder grows over a multi-day
+    # recording, so it runs at most this often (the label text otherwise keeps the last value).
+    RECORDING_SIZE_INTERVAL_S = 10.0
+
+    def _update_recording_info(self) -> None:
+        paths = self._rec_session_paths
+        if self.state != AppState.RECORDING or paths is None:
+            self.recording_info_label.setText("")
+            self._rec_size_checked_at = None
             return
-        self._setup_options_expanded = not self._setup_options_expanded
-        self.setup_panel.setVisible(self._setup_options_expanded)
-        self._refresh_setup_options_toggle_text()
+        now = time.monotonic()
+        last = getattr(self, "_rec_size_checked_at", None)
+        if last is not None and now - last < self.RECORDING_SIZE_INTERVAL_S:
+            return
+        self._rec_size_checked_at = now
+        size = self._recording_size_bytes()
+        shown = f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB"
+        self.recording_info_label.setText(f"{paths.basename} · {shown}")
 
     def _update_recording_chrome(self) -> None:
-        """Hide setup chrome while recording; keep session bar (video, transport, ADL)."""
-        if not hasattr(self, "session_bar"):
+        """Recording cues and locks: title, REC badge, read-only Settings, locked Adjust image panel."""
+        if not hasattr(self, "adjust_panel"):
             return
         rec = self.state == AppState.RECORDING
-        if rec:
-            self.setup_options_toggle.setVisible(False)
-            self.setup_panel.setVisible(False)
-            self.preview_button.setVisible(False)
-            self.status_label.setMaximumHeight(72)
-        else:
-            self.setup_options_toggle.setVisible(True)
-            self.setup_panel.setVisible(self._setup_options_expanded)
-            self.preview_button.setVisible(True)
-            self.status_label.setMaximumHeight(16_777_215)
-        self._refresh_setup_options_toggle_text()
-
-        if rec:
-            self.setWindowTitle("● REC — Camera Preview")
-            self._rec_blink_on = True
-            self.rec_indicator_label.setVisible(True)
-            if not self.rec_blink_timer.isActive():
-                self.rec_blink_timer.start()
-        else:
-            self.setWindowTitle("Camera Preview")
-            self.rec_blink_timer.stop()
-            self.rec_indicator_label.setVisible(False)
-
-    def _toggle_rec_blink(self) -> None:
-        """Blink the REC banner so it stays noticeable even in peripheral vision."""
-        self._rec_blink_on = not self._rec_blink_on
-        self.rec_indicator_label.setStyleSheet(
-            "QLabel { color: white; background-color: %s; border-radius: 4px;"
-            " font-size: 20px; font-weight: bold; padding: 6px; }"
-            % ("#c62828" if self._rec_blink_on else "#7a1414")
+        # The Settings pages and the image tuning controls were not reachable while recording
+        # before either (the old setup panel was hidden): they are read-only now.
+        self.settings_dialog.set_read_only(rec)
+        self.adjust_panel_body.setEnabled(not rec)
+        self.adjust_locked_note.setVisible(rec)
+        self.start_label_button.setEnabled(rec)
+        self.end_label_button.setEnabled(rec)
+        self.status_label.setMaximumHeight(72 if rec else 16_777_215)
+        self.record_button.setStyleSheet(
+            "QPushButton { background-color: #c62828; color: white; font-weight: bold;"
+            " border: 1px solid #8e1b1b; border-radius: 3px; padding: 3px 10px; }"
+            "QPushButton:disabled { background-color: #d9a0a0; }" if rec else ""
         )
+        if rec:
+            if not self.rec_blink_timer.isActive():
+                self._rec_started_at = time.monotonic()
+                self._rec_blink_on = True
+                self.rec_blink_timer.start()
+            self.rec_indicator_label.setVisible(True)
+        else:
+            self.rec_blink_timer.stop()
+            self._rec_started_at = None
+            self._rec_session_paths = None
+            self.rec_indicator_label.setVisible(False)
+        self._toggle_rec_blink(flip=False)
+        self._update_recording_info()
+        self._update_window_title()
+
+    def _toggle_rec_blink(self, flip: bool = True) -> None:
+        """Once per timer tick: refresh the REC badge time and blink its dot so it stays noticeable."""
+        if flip:
+            self._rec_blink_on = not self._rec_blink_on
+        self.rec_indicator_label.setText(f"● REC {self._rec_elapsed_text()}")
+        self.rec_indicator_label.setStyleSheet(
+            self._rec_badge_style("#c62828" if self._rec_blink_on else "#8e1b1b")
+        )
+        if flip:
+            self._update_window_title()
+            self._update_recording_info()
+
+    # ------------------------------------------------------------------
+    # Status chips: colour and text come from the state the detail widgets already show
+    # ------------------------------------------------------------------
+    def _chip_states(self) -> dict[str, tuple[str, str]]:
+        """{chip key: (level, text)}; level is ok / warn / bad / off."""
+        states: dict[str, tuple[str, str]] = {}
+        slots = self._slots()
+        if not slots:
+            states["cameras"] = ("off", "Cameras: not detected")
+        elif self.preview_running:
+            fps = self.frame_rate_spin.value()
+            states["cameras"] = (self._preview_health_level, f"Cameras: {len(slots)} · {fps:g} fps")
+        else:
+            states["cameras"] = ("ok", f"Cameras: {len(slots)} detected")
+
+        recording = self.state == AppState.RECORDING
+        mic_text = self.audio_label.text()
+        if self.audio_input_combo.currentData() is None:
+            states["microphone"] = ("off", "Microphone: off")
+        elif recording and (self._session_audio is None or mic_text.startswith("Microphone: failed")):
+            states["microphone"] = ("bad", "Microphone: failed")
+        elif recording and "monitor unavailable" in mic_text:
+            states["microphone"] = ("warn", "Microphone: no monitor")
+        else:
+            states["microphone"] = ("ok", "Microphone: recording" if recording else "Microphone: on")
+
+        level = self._heartbeat_level
+        if self._heartbeat_job_kind:
+            hb_text = f"Heartbeat: {self._heartbeat_job_kind}…"
+        else:
+            hb_text = "Heartbeat: " + {"ok": "running", "warn": "check", "bad": "error", "off": "stopped"}[level]
+        states["heartbeat"] = (level, hb_text)
+
+        level = self._clock_level
+        clock_text = "Clock server: " + {
+            "ok": "ok", "warn": "check", "bad": "not running", "off": "unknown"}[level]
+        if self._clock_clients is not None:
+            clock_text += " · %d device%s" % (self._clock_clients, "" if self._clock_clients == 1 else "s")
+        states["clock"] = (level, clock_text)
+
+        states["disk"] = self._disk_state
+
+        level = self._power_level
+        states["power"] = (level, "Power: " + {
+            "ok": "ok", "warn": "warning", "bad": "problem", "off": "n/a"}[level])
+
+        if self.calibration_status is not None:
+            ready = self.calibration_status.ready
+            states["pose"] = ("ok", "3D pose: ready") if ready else ("warn", "3D pose: not ready")
+        elif self._calibration_error:
+            states["pose"] = ("warn", "3D pose: error")
+        else:
+            states["pose"] = ("off", "3D pose: n/a")
+        return states
+
+    def _update_status_chips(self) -> None:
+        """Refresh every chip; show the detail of a chip that just turned red when none is open."""
+        if not hasattr(self, "_chip_detail_widgets") or not hasattr(self, "cameras") or not hasattr(self, "state"):
+            return
+        for key, (level, text) in self._chip_states().items():
+            chip = self.status_chips[key]
+            if chip.level != level or chip.chip_text != text:
+                chip.set_state(level, text)
+            if level == "bad":
+                if self._chip_selected is None and key not in self._chip_auto_shown:
+                    self._chip_auto_shown.add(key)
+                    self._select_chip(key)
+            else:
+                self._chip_auto_shown.discard(key)
+
+    def _select_chip(self, key: str | None) -> None:
+        """Show the detail widget of chip `key` (None hides the details area)."""
+        self._chip_selected = key
+        for chip_key, chip in self.status_chips.items():
+            chip.setChecked(chip_key == key)
+        for chip_key, widget in self._chip_detail_widgets.items():
+            widget.setVisible(chip_key == key)
+        self.chip_details_frame.setVisible(key is not None)
+
+    def _on_chip_clicked(self, key: str) -> None:
+        self._select_chip(None if self._chip_selected == key else key)
+
+    def _set_adjust_panel_open(self, open_: bool) -> None:
+        self.adjust_panel.setVisible(open_)
+        self.adjust_image_button.setChecked(open_)
+
+    def _on_adjust_image_clicked(self, _checked: bool = False) -> None:
+        """The Adjust image button toggles the side panel."""
+        self._set_adjust_panel_open(not self.adjust_panel.isVisibleTo(self))
 
     def _auto_setup_board(self) -> cal_core.BoardConfig:
         """Board A as the current setup recorded it (measured size), else A-big at its measured size."""
@@ -1182,14 +1700,6 @@ class MainWindow(QWidget):
         self._sync_auto_mode_combos_from_camera()
         self._sync_image_sliders_from_camera()
         self._update_camera_tuning_widgets_enabled()
-
-    def _on_camera_tuning_toggle(self) -> None:
-        self._camera_tuning_expanded = not self._camera_tuning_expanded
-        self.camera_tuning_panel.setVisible(self._camera_tuning_expanded)
-        arrow = "▼" if self._camera_tuning_expanded else "▶"
-        self.camera_tuning_toggle.setText(
-            f"{arrow} Camera image — exposure, gain, gamma, black level"
-        )
 
     def _on_auto_mode_changed(self, node: str, entry_name: str) -> None:
         meta = self._auto_mode_meta.get(node)
@@ -1760,6 +2270,10 @@ class MainWindow(QWidget):
     # ------------------------------------------------------------------
     def _refresh_calibration_status(self) -> None:
         """Re-read the stored calibrations and show whether 3D pose is available."""
+        self._compute_calibration_status()
+        self._update_status_chips()
+
+    def _compute_calibration_status(self) -> None:
         self._calibration_error = None
         slots = self._slots()
         if not slots:
@@ -1969,7 +2483,7 @@ class MainWindow(QWidget):
             self._clear_camera_group()
             return False, (
                 format_camera_summary(selection)
-                + " Check the connection or SLEEVE_VIDEO_GUI_CAMERA_SERIALS."
+                + " Check the connection or Settings > Recording > Cameras."
             )
         self._install_camera_group(selection)
         if len(selection.bound) == 1:
@@ -1992,7 +2506,7 @@ class MainWindow(QWidget):
         self.status_label.setText("Detecting camera...")
         try:
             discovered = enumerate_cameras()
-            selection = select_cameras(discovered, parse_serials_env())
+            selection = select_cameras(discovered, parse_serials_env(self._effective_env()))
         except Exception as exc:
             self._clear_camera_group()
             found, message = False, f"Error: could not list cameras ({exc})"
@@ -2013,98 +2527,6 @@ class MainWindow(QWidget):
 
         self._apply_state()
         self._refresh_calibration_status()
-
-    def on_scan_daq_clicked(self):
-        """Scan for connected NI-DAQ devices and populate the dropdown."""
-        self.daq_line_combo.clear()
-
-        # NI output is released to the SyncService heartbeat by default. Say so
-        # explicitly rather than letting it look like a hardware fault.
-        if not ni_output_enabled():
-            self.daq_line_combo.addItem("Disabled by configuration", None)
-            self.connect_daq_button.setEnabled(False)
-            self.sync_button.setEnabled(False)
-            self.sync_label.setText(NI_DISABLED_MESSAGE)
-            return
-
-        lines = list_do_lines()
-        if lines:
-            for line in lines:
-                self.daq_line_combo.addItem(line, line)
-            self.connect_daq_button.setEnabled(True)
-            self.sync_label.setText(f"Found {len(lines)} DO line(s) — select one and click Connect")
-        else:
-            self.daq_line_combo.addItem("No lines detected", None)
-            self.connect_daq_button.setEnabled(False)
-            self.sync_label.setText("No NI devices found — check connections and drivers")
-
-    def on_connect_daq_clicked(self):
-        """Connect to the selected NI-DAQ line and update UI."""
-        selected_line = self.daq_line_combo.currentData()
-        if selected_line is None:
-            self.sync_label.setText("No DO line selected")
-            return
-        try:
-            cfg = DOLine(line=selected_line, idle_low=True)
-            self.daq = NIDaqDO(cfg)
-            self.daq.start()
-
-            self.pulse_manager = PulseManager(daq=self.daq, default_width_s=0.010)
-            self.pulse_manager.start()
-
-            self.sync_label.setText(f"Sync available — connected to {selected_line}")
-            self.connect_daq_button.setEnabled(False)
-            self.scan_daq_button.setEnabled(False)
-            self.daq_line_combo.setEnabled(False)
-            self.sync_button.setEnabled(True)
-
-        except Exception as e:
-            self.sync_label.setText(f"Sync not available — {e.__class__.__name__}: {e}")
-            self.daq = None
-            self.pulse_manager = None
-            self.sync_button.setEnabled(False)
-
-    def on_sync_pulse_clicked(self):
-        """Send a sync pulse.
-
-        - If recording: send a sync pulse AND mark its window in the metadata.
-        - If NOT recording: send a simple test pulse only (no logging).
-        """
-        # If NOT recording, just send a test pulse (no logging window)
-        if self.state != AppState.RECORDING:
-            if self.pulse_manager is not None and sys.platform.startswith("win"):
-                try:
-                    # Use a short test pulse
-                    self.pulse_manager.request_pulse(
-                        width_s=SYNC_WIDTH_RECORD,
-                        label="test_pulse",
-                    )
-                    self.sync_label.setText("Test pulse sent (no logging, not recording).")
-                except Exception as e:
-                    self.sync_label.setText(f"Test pulse failed: {e}")
-            else:
-                self.sync_label.setText("DAQ not connected.")
-            return
-
-        # === Recording case: send sync pulse and mark window ===
-        # Increment which manual sync this is
-        self.manual_sync_count += 1
-
-        # Map count -> pulse width
-        width = SYNC_WIDTH_RECORD * (self.manual_sync_count + 1)
-        label = f"manual_sync_{width * 1000:.0f}_ms"
-
-        try:
-            # hardware pulse
-            if self.pulse_manager is not None and sys.platform.startswith("win"):
-                self.pulse_manager.request_pulse(width_s=width, label=label)
-
-            # logging window
-            self.cameras.notify_sync_pulse_window(width_s=width, label=label)
-
-            self.sync_label.setText(f"Sync pulse sent ({label}, {width * 1000:.0f} ms).")
-        except Exception as e:
-            self.sync_label.setText(f"Pulse failed: {e}")
 
     def on_preview_clicked(self):
         if not self.preview_running:
@@ -2127,7 +2549,8 @@ class MainWindow(QWidget):
                 rt.last_seq = None
             self._reset_all_diagnostics()
             self.preview_health_label.setText("Preview pipeline: measuring…")
-            self.preview_button.setText("Stop Preview")
+            self._preview_health_level = "ok"
+            self.preview_button.setText("Stop preview")
             self.state = AppState.PREVIEWING
             self._apply_state()
             # Fresh session: let the fps-based default pick the checkbox
@@ -2202,7 +2625,9 @@ class MainWindow(QWidget):
         # segments manifest, events) from one stem, so they can't
         # drift out of sync with each other. Every camera shares the
         # session's timestamp; each camera's files carry its own tag.
-        output_dir = resolve_output_dir(explicit=self._configured_output_dir)
+        output_dir = resolve_output_dir(
+            explicit=self._configured_output_dir, env=self._effective_env()
+        )
         if not self._confirm_disk_safe_to_record(
             output_dir, bypass_confirmation=bypass_confirmation
         ):
@@ -2218,7 +2643,7 @@ class MainWindow(QWidget):
         self._keepalive_state = apply_keep_awake(self._keepalive_request)
 
         self.record_button.setEnabled(False)
-        self.record_button.setText("Starting recording… please wait")
+        self.record_button.setText("Starting recording…")
         self.status_label.setText("Starting recording…")
         QApplication.processEvents()
 
@@ -2229,6 +2654,7 @@ class MainWindow(QWidget):
             lambda slot: paths_by_serial[slot.serial],
             lambda slot: slot.controller.get_acquisition_frame_rate() or 30.0,
             best_effort=bypass_confirmation,
+            segment_seconds=resolve_segment_seconds(env=self._effective_env()),
         )
         self.status_label.setText(result.message)
         QApplication.processEvents()
@@ -2276,31 +2702,15 @@ class MainWindow(QWidget):
                 print(f"Audio recording failed: {exc}")
                 self.audio_label.setText(f"Microphone: failed ({exc}) — video only")
 
-        # 1) fire a 100 ms hardware pulse
-        if self.pulse_manager is not None and sys.platform.startswith("win"):
-            try:
-                self.pulse_manager.request_pulse(
-                    width_s=SYNC_WIDTH_RECORD,
-                    label="record_start",
-                )
-            except Exception as e:
-                print("Record-start pulse failed:", e)
-
-        # 2) tell the camera to mark frames in this window only
-        # if we actually sent a hardware pulse
-        if self.pulse_manager is not None and sys.platform.startswith("win"):
-            self.cameras.notify_sync_pulse_window(
-                width_s=SYNC_WIDTH_RECORD,
-                label="record_start",
-            )
-
-        self.manual_sync_count = 0  # reset manual counter
+        # No sync pulse is sent from here: only the heartbeat process opens the DAQ.
+        # The sync_label column in the frame metadata stays empty at record start.
         self._reset_label_marker_session()
 
+        self._rec_session_paths = session_paths
         self.state = AppState.RECORDING
         self._apply_state()
 
-        # Last, so the validated start path (start, diagnostics, mic, sync pulse) runs
+        # Last, so the validated start path (start, diagnostics, mic) runs
         # exactly as before: the status read touches the camera locks and the snapshot fsyncs.
         try:
             self._refresh_calibration_status()
@@ -2495,14 +2905,16 @@ class MainWindow(QWidget):
                     )
 
             if age_value == "":
-                segments.append(f"{prefix}no new frame ({rendered_fps:.1f} displayed fps)")
+                health = f"no new frame ({rendered_fps:.1f} displayed fps)"
                 color = "#b71c1c"
             else:
                 age_ms = float(age_value)
-                segments.append(f"{prefix}{age_ms:.0f} ms, {rendered_fps:.1f} displayed fps")
+                health = f"{age_ms:.0f} ms, {rendered_fps:.1f} displayed fps"
                 color = "#2e7d32" if age_ms <= 250.0 else "#e65100"
+            segments.append(f"{prefix}{health}")
             if multi:
-                rt.tile.set_caption(f"{slot.label} — {segments[-1]}", color)
+                # The caption names the camera once (the prefix already holds its label).
+                rt.tile.set_caption(f"{slot.label} — {health}", color)
             if color == "#b71c1c" or (color == "#e65100" and worst_color == "#2e7d32"):
                 worst_color = color
             if frame_gaps or incomplete or errors:
@@ -2530,11 +2942,7 @@ class MainWindow(QWidget):
             warning_state = self._recording_warnings.summarize(now_s=time.monotonic())
             if warning_state.healthy_for_s is not None:
                 text = f"Healthy for {format_duration_s(warning_state.healthy_for_s)} — {text}"
-            self.setWindowTitle(f"SmartSleeve Recorder — Recording ({as_of})")
-        elif self._power_paused:
-            self.setWindowTitle("SmartSleeve Recorder — Paused for power safety")
-        else:
-            self.setWindowTitle("SmartSleeve Recorder")
+        # (The window title is set by _update_window_title, not here.)
 
         # A delayed one-second diagnostics timer indicates that the Qt event
         # loop itself was unable to run, even if it catches up with a fresh
@@ -2556,6 +2964,8 @@ class MainWindow(QWidget):
         self.preview_health_label.setStyleSheet(
             f"color: {color}; font-size: 11px;"
         )
+        self._preview_health_level = {"#2e7d32": "ok", "#e65100": "warn"}.get(color, "bad")
+        self._update_status_chips()
 
     def update_frame(self):
         for slot in self._slots():
@@ -2598,6 +3008,12 @@ class MainWindow(QWidget):
         else:
             return
 
+        self._log_label_event(label_event)
+
+    def _log_label_event(self, label_event: str) -> None:
+        """Log a label start / end: the S / E keys and the Start label / End label buttons."""
+        if self.state != AppState.RECORDING:
+            return
         adl_id = self.adl_dropdown.currentData()
         adl_label = self.adl_dropdown.currentText() if adl_id is not None else None
         self.cameras.notify_label_event(label_event, adl_id, adl_label)
@@ -2609,15 +3025,407 @@ class MainWindow(QWidget):
             f"{pair_message}"
         )
 
+    # ------------------------------------------------------------------ heartbeat (Sleeve LED pulse script)
+    # The heartbeat runs detached and keeps running when this window closes (closeEvent does not stop it).
+    # Logic without Qt: backend/heartbeat_status.py; process control: backend/heartbeat_process.py.
+    _HEARTBEAT_COLORS = {
+        "grey": ("#f0f0f0", "#555"),
+        "green": ("#e8f5e9", "#2e7d32"),
+        "orange": ("#fff8e1", "#e65100"),
+        "red": ("#ffebee", "#b71c1c"),
+    }
+
+    def _build_heartbeat_strip(self, layout) -> None:
+        self.heartbeat_controller = HeartbeatController()
+        self._heartbeat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="heartbeat")
+        self._heartbeat_job: Future | None = None
+        self._heartbeat_job_kind: str | None = None      # "starting" / "stopping" while a job runs
+        self._heartbeat_state = None
+        self._heartbeat_error = ""
+        self._heartbeat_found_earlier = False
+        self._heartbeat_header_cache: dict = {}          # log path -> header dict
+        self._heartbeat_log_reader = HeartbeatLogReader()   # incremental tail of the jsonl (cheap)
+        self._heartbeat_log_pid = None                      # reader is reset when the heartbeat run changes
+        self.heartbeat_frame = QFrame()
+        self.heartbeat_frame.setObjectName("heartbeatFrame")
+        row = QHBoxLayout(self.heartbeat_frame)
+        row.setContentsMargins(8, 5, 8, 5)
+        self.heartbeat_label = QLabel("Heartbeat: stopped")
+        self.heartbeat_label.setWordWrap(True)
+        row.addWidget(self.heartbeat_label, stretch=1)
+        self.heartbeat_button = QPushButton("Start heartbeat")
+        self.heartbeat_button.clicked.connect(self._on_heartbeat_button_clicked)
+        # (the button itself sits in the action bar; the strip is the Heartbeat chip's detail)
+        layout.addWidget(self.heartbeat_frame)
+        self._build_clock_strip(layout)
+
+    def _build_clock_strip(self, layout) -> None:
+        """Second strip: the clock server (server.exe), polled every 30 s by sleeve-clock.ps1 off the GUI thread."""
+        self._clock_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clock-status")
+        self._clock_job: Future | None = None
+        self.clock_frame = QFrame()
+        self.clock_frame.setObjectName("clockFrame")
+        row = QHBoxLayout(self.clock_frame)
+        row.setContentsMargins(8, 5, 8, 5)
+        self.clock_label = QLabel("Clock server: checking…")
+        self.clock_label.setWordWrap(True)
+        row.addWidget(self.clock_label, stretch=1)
+        self.clock_refresh_button = QPushButton("Refresh")
+        self.clock_refresh_button.clicked.connect(self._refresh_clock_status)
+        row.addWidget(self.clock_refresh_button)
+        layout.addWidget(self.clock_frame)
+        self._apply_clock_status(ClockServerStatus("grey", "Clock server: checking…"))
+
+    def _build_heartbeat_group(self) -> QGroupBox:
+        saved = load_heartbeat_settings()
+        box = QGroupBox("Heartbeat")
+        form = QFormLayout(box)
+
+        def path_row(edit, title, directory=False):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.addWidget(edit, stretch=1)
+            b = QPushButton("Browse…")
+
+            def browse():
+                if directory:
+                    chosen = QFileDialog.getExistingDirectory(self, title, edit.text())
+                else:
+                    chosen, _ = QFileDialog.getOpenFileName(self, title, edit.text())
+                if chosen:
+                    edit.setText(chosen)
+            b.clicked.connect(browse)
+            h.addWidget(b)
+            return w, b
+
+        self.hb_script_edit = QLineEdit(saved.script_path)
+        self.hb_python_edit = QLineEdit(saved.python_exe)
+        self.hb_python_edit.setToolTip("The Python that runs heartbeat.py. It needs the nidaqmx package.")
+        self.hb_device_edit = QLineEdit(saved.device)
+        self.hb_led_edit = QLineEdit(saved.led_line)
+        self.hb_lines_spin = QSpinBox()
+        self.hb_lines_spin.setRange(1, 3)
+        self.hb_lines_spin.setValue(min(3, max(1, saved.lines_available)))
+        self.hb_line2_edit = QLineEdit(saved.line2)
+        self.hb_line3_edit = QLineEdit(saved.line3)
+        self.hb_min_spin = QDoubleSpinBox()
+        self.hb_max_spin = QDoubleSpinBox()
+        for sp, v in ((self.hb_min_spin, saved.min_interval_s), (self.hb_max_spin, saved.max_interval_s)):
+            sp.setRange(0.1, 3600.0)
+            sp.setDecimals(2)
+            sp.setSuffix(" s")
+            sp.setValue(v)
+        self.hb_out_edit = QLineEdit(saved.out_dir)
+        script_w, self.hb_script_browse = path_row(self.hb_script_edit, "Choose heartbeat.py")
+        python_w, self.hb_python_browse = path_row(self.hb_python_edit, "Choose the Python executable")
+        out_w, self.hb_out_browse = path_row(self.hb_out_edit, "Choose the heartbeat log folder", directory=True)
+        self.hb_clock_edit = QLineEdit(load_clock_script_path() or default_clock_script_path(saved.script_path))
+        self.hb_clock_edit.setToolTip(
+            "sleeve-clock.ps1 (in <Sleeve root>/zoom-scrape): used to show the clock server status.")
+        clock_w, self.hb_clock_browse = path_row(self.hb_clock_edit, "Choose sleeve-clock.ps1")
+        self.hb_clock_edit.textChanged.connect(lambda _t: self._on_clock_script_changed())
+        form.addRow("heartbeat.py", script_w)
+        form.addRow("sleeve-clock.ps1", clock_w)
+        form.addRow("Python (needs nidaqmx)", python_w)
+        form.addRow("DAQ device", self.hb_device_edit)
+        form.addRow("LED line", self.hb_led_edit)
+        form.addRow("Lines available", self.hb_lines_spin)
+        form.addRow("Line 2", self.hb_line2_edit)
+        form.addRow("Line 3", self.hb_line3_edit)
+        form.addRow("Min interval", self.hb_min_spin)
+        form.addRow("Max interval", self.hb_max_spin)
+        form.addRow("Log folder", out_w)
+        self.hb_lines_spin.valueChanged.connect(self._update_heartbeat_fields_enabled)
+        self._heartbeat_setting_widgets = [
+            self.hb_script_edit, self.hb_script_browse, self.hb_python_edit, self.hb_python_browse,
+            self.hb_device_edit, self.hb_led_edit, self.hb_lines_spin, self.hb_line2_edit,
+            self.hb_line3_edit, self.hb_min_spin, self.hb_max_spin, self.hb_out_edit, self.hb_out_browse,
+        ]
+        self._update_heartbeat_fields_enabled()
+        return box
+
+    def _heartbeat_settings_from_widgets(self) -> HeartbeatSettings:
+        return heartbeat_settings_from_fields({
+            "script_path": self.hb_script_edit.text().strip(),
+            "python_exe": self.hb_python_edit.text().strip(),
+            "device": self.hb_device_edit.text().strip(),
+            "led_line": self.hb_led_edit.text().strip(),
+            "lines_available": self.hb_lines_spin.value(),
+            "line2": self.hb_line2_edit.text().strip(),
+            "line3": self.hb_line3_edit.text().strip(),
+            "min_interval_s": self.hb_min_spin.value(),
+            "max_interval_s": self.hb_max_spin.value(),
+            "out_dir": self.hb_out_edit.text().strip(),
+        })
+
+    def _load_heartbeat_settings_into_widgets(self, s: HeartbeatSettings) -> None:
+        self.hb_script_edit.setText(s.script_path)
+        self.hb_python_edit.setText(s.python_exe)
+        self.hb_device_edit.setText(s.device)
+        self.hb_led_edit.setText(s.led_line)
+        self.hb_lines_spin.setValue(min(3, max(1, s.lines_available)))
+        self.hb_line2_edit.setText(s.line2)
+        self.hb_line3_edit.setText(s.line3)
+        self.hb_min_spin.setValue(s.min_interval_s)
+        self.hb_max_spin.setValue(s.max_interval_s)
+        self.hb_out_edit.setText(s.out_dir)
+
+    def _update_heartbeat_fields_enabled(self) -> None:
+        """Settings are locked while a heartbeat runs or a start/stop is in progress."""
+        locked = self._heartbeat_state is not None or self._heartbeat_job is not None
+        for w in self._heartbeat_setting_widgets:
+            w.setEnabled(not locked)
+        if not locked:
+            n = self.hb_lines_spin.value()
+            self.hb_line2_edit.setEnabled(n >= 2)
+            self.hb_line3_edit.setEnabled(n >= 3)
+
+    def _init_heartbeat(self) -> None:
+        """At start-up: pick up a heartbeat started by an earlier GUI session; never start another."""
+        try:
+            found = self.heartbeat_controller.running()
+        except Exception as exc:  # noqa: BLE001
+            found = None
+            self._heartbeat_error = f"could not check for a running heartbeat: {exc}"
+        if found is not None:
+            self._heartbeat_state = found
+            self._heartbeat_found_earlier = True
+            self._load_heartbeat_settings_into_widgets(HeartbeatSettings.from_dict(found.settings))
+        self.heartbeat_timer = QTimer(self)
+        self.heartbeat_timer.timeout.connect(self._refresh_heartbeat_status)
+        self.heartbeat_timer.start(2000)
+        self.heartbeat_job_timer = QTimer(self)
+        self.heartbeat_job_timer.timeout.connect(self._poll_heartbeat_job)
+        self.clock_timer = QTimer(self)
+        self.clock_timer.timeout.connect(self._refresh_clock_status)
+        self.clock_timer.start(30000)   # each check starts PowerShell (~1 s of CPU): keep it rare while recording
+        self.clock_poll_timer = QTimer(self)
+        self.clock_poll_timer.timeout.connect(self._poll_clock_job)
+        self._refresh_heartbeat_display()
+        self._refresh_clock_status()
+
+    def _clock_script_path(self) -> str:
+        text = self.hb_clock_edit.text().strip()
+        return text or default_clock_script_path(self.hb_script_edit.text().strip())
+
+    def _on_clock_script_changed(self) -> None:
+        try:
+            save_clock_script_path(self.hb_clock_edit.text().strip())
+        except OSError as exc:
+            print("Could not save the clock script setting:", exc)
+
+    def _refresh_clock_status(self) -> None:
+        """Start one status call on the worker thread; skipped while the previous one is still running."""
+        if self._clock_job is not None:
+            return
+        path = self._clock_script_path()
+        self._clock_job = self._clock_pool.submit(run_clock_server_status, path)
+        self.clock_poll_timer.start(100)
+
+    def _poll_clock_job(self) -> None:
+        job = self._clock_job
+        if job is None or not job.done():
+            return
+        self.clock_poll_timer.stop()
+        self._clock_job = None
+        try:
+            status = job.result()
+        except Exception as exc:  # noqa: BLE001
+            status = ClockServerStatus("grey", f"Clock server: status not available ({type(exc).__name__}: {exc})")
+        self._apply_clock_status(status)
+
+    def _apply_clock_status(self, status: ClockServerStatus) -> None:
+        background, foreground = self._HEARTBEAT_COLORS[status.level]
+        self._clock_level = _LEVEL_FROM_COLOR.get(status.level, "off")
+        self._clock_clients = clock_client_count(status)
+        self.clock_label.setText(status.text)
+        self.clock_label.setToolTip(status.tooltip or status.text)
+        self.clock_frame.setStyleSheet(
+            "QFrame#clockFrame {"
+            f" background: {background}; border: 1px solid {foreground};"
+            " border-radius: 4px; }"
+            f"QLabel {{ color: {foreground}; font-weight: 600; }}"
+        )
+        self._update_status_chips()
+
+    def _heartbeat_header(self, log_path) -> dict:
+        if log_path is None:
+            return {}
+        key = str(log_path)
+        hdr = self._heartbeat_header_cache.get(key)
+        if hdr is None:
+            hdr = read_heartbeat_header(log_path)
+            if hdr:                      # cache only a successful read; the file may not exist yet
+                self._heartbeat_header_cache[key] = hdr
+        return hdr or {}
+
+    def _heartbeat_log_summary(self, st, log_path):
+        """Pulses / last pulse / errors from the jsonl (incremental; totals restart when the run's pid changes)."""
+        if st.pid != self._heartbeat_log_pid:
+            self._heartbeat_log_reader.reset()
+            self._heartbeat_log_pid = st.pid
+        try:
+            return self._heartbeat_log_reader.poll(log_path)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _refresh_heartbeat_status(self) -> None:
+        """Every 2 s: is the heartbeat still alive (reads a small json + a pid check)."""
+        if self._heartbeat_job is not None:
+            return
+        try:
+            st = self.heartbeat_controller.running()
+        except Exception as exc:  # noqa: BLE001
+            self._heartbeat_error = f"could not check the heartbeat: {exc}"
+            self._refresh_heartbeat_display()
+            return
+        if st is None and self._heartbeat_state is not None:
+            self._heartbeat_error = (
+                f"the heartbeat (pid {self._heartbeat_state.pid}) is no longer running; it was not stopped "
+                "from this window. See its console log in the log folder.")
+            self._heartbeat_found_earlier = False
+        self._heartbeat_state = st
+        self._refresh_heartbeat_display()
+
+    def _refresh_heartbeat_display(self) -> None:
+        st = self._heartbeat_state
+        log_path = None
+        header = {}
+        summary = None
+        if st is not None and self._heartbeat_job is None:
+            try:
+                log_path = self.heartbeat_controller.log_path()
+            except Exception:  # noqa: BLE001
+                log_path = None
+            header = self._heartbeat_header(log_path)
+            summary = self._heartbeat_log_summary(st, log_path)
+        color, text = heartbeat_status_for(
+            self._heartbeat_job_kind, st, header, log_path, self._heartbeat_error,
+            self._heartbeat_found_earlier, summary)
+        background, foreground = self._HEARTBEAT_COLORS[color]
+        self.heartbeat_label.setText(text)
+        self.heartbeat_label.setToolTip(self._heartbeat_error or text)
+        self.heartbeat_frame.setStyleSheet(
+            "QFrame#heartbeatFrame {"
+            f" background: {background}; border: 1px solid {foreground};"
+            " border-radius: 4px; }"
+            f"QLabel {{ color: {foreground}; font-weight: 600; }}"
+        )
+        self._heartbeat_level = _LEVEL_FROM_COLOR.get(color, "off")
+        busy = self._heartbeat_job is not None
+        self.heartbeat_button.setText("Stop heartbeat" if st is not None else "Start heartbeat")
+        self.heartbeat_button.setEnabled(not busy)
+        self._update_heartbeat_fields_enabled()
+        self._update_status_chips()
+
+    def _on_heartbeat_button_clicked(self) -> None:
+        if self._heartbeat_job is not None:
+            return
+        if self._heartbeat_state is not None:
+            self._stop_heartbeat()
+        else:
+            self._start_heartbeat()
+
+    def _start_heartbeat(self) -> None:
+        settings = self._heartbeat_settings_from_widgets()
+        errors = validate_heartbeat_settings(settings)
+        if errors:
+            msg = "Heartbeat not started:\n- " + "\n- ".join(errors)
+            self._heartbeat_error = "; ".join(errors)
+            self.status_label.setText(msg)
+            self._refresh_heartbeat_display()
+            QMessageBox.warning(self, "Heartbeat settings", msg)
+            return
+        try:
+            save_heartbeat_settings(settings, clock_script_path=self.hb_clock_edit.text().strip())
+        except OSError as exc:
+            print("Could not save heartbeat settings:", exc)
+        self._heartbeat_error = ""
+        self._heartbeat_found_earlier = False
+        self._submit_heartbeat_job("starting", lambda: self.heartbeat_controller.start(settings))
+
+    def _stop_heartbeat(self, force: bool = False) -> None:
+        self._heartbeat_error = ""
+        self._submit_heartbeat_job(
+            "stopping", lambda: self.heartbeat_controller.stop(timeout_s=15, force=force))
+
+    def _submit_heartbeat_job(self, kind: str, fn) -> None:
+        """Run a blocking controller call (start waits up to ~3 s, stop up to 15 s) off the GUI thread."""
+        self._heartbeat_job_kind = kind
+        self._heartbeat_job = self._heartbeat_pool.submit(fn)
+        self.heartbeat_job_timer.start(100)
+        self._refresh_heartbeat_display()
+
+    def _poll_heartbeat_job(self) -> None:
+        job = self._heartbeat_job
+        if job is None or not job.done():
+            return
+        self.heartbeat_job_timer.stop()
+        kind = self._heartbeat_job_kind
+        self._heartbeat_job = None
+        self._heartbeat_job_kind = None
+        try:
+            result = job.result()
+        except HeartbeatError as exc:
+            self._heartbeat_error = str(exc)
+            self.status_label.setText("Heartbeat: " + heartbeat_error_first_line(str(exc)) + " (details: click the Heartbeat chip)")
+            self._heartbeat_state = self._safe_heartbeat_running()
+            self._refresh_heartbeat_display()
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._heartbeat_error = f"{type(exc).__name__}: {exc}"
+            self.status_label.setText("Heartbeat: " + heartbeat_error_first_line(self._heartbeat_error) + " (details: click the Heartbeat chip)")
+            self._heartbeat_state = self._safe_heartbeat_running()
+            self._refresh_heartbeat_display()
+            return
+        if kind == "starting":
+            self._heartbeat_state = result
+            self._refresh_heartbeat_display()
+            return
+        # stopping
+        self._heartbeat_state = self._safe_heartbeat_running()
+        if result.stopped:
+            self.status_label.setText(heartbeat_stop_summary(result))
+            if result.stop_record is False:
+                self._heartbeat_error = heartbeat_stop_summary(result)
+            self._refresh_heartbeat_display()
+            return
+        self._refresh_heartbeat_display()
+        answer = QMessageBox.question(
+            self, "Heartbeat did not stop",
+            f"{result.message}\n\nForce-stop it? A forced stop kills the process, so the heartbeat log "
+            "will have NO \"stop\" record.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self._stop_heartbeat(force=True)
+        else:
+            self.status_label.setText(result.message)
+
+    def _safe_heartbeat_running(self):
+        try:
+            return self.heartbeat_controller.running()
+        except Exception:  # noqa: BLE001
+            return None
+
     def closeEvent(self, event):
         """Ensure all hardware and timers are properly stopped."""
         try:
             self._close_calibration_window()
         except Exception as e:
             print("Error closing the calibration window:", e)
+        self.settings_dialog.close()  # a visible non-modal window would keep the application running
+        self.rec_blink_timer.stop()
         self.reference_timer.stop()
         self._reference_pool.shutdown(wait=False, cancel_futures=True)
         self._auto_setup_pool.shutdown(wait=False, cancel_futures=True)
+        # The heartbeat is deliberately NOT stopped here: it runs detached and outlives this window.
+        self.heartbeat_timer.stop()
+        self.clock_timer.stop()
+        self.clock_poll_timer.stop()
+        self._clock_pool.shutdown(wait=False, cancel_futures=True)
+        self.heartbeat_job_timer.stop()
+        self._heartbeat_pool.shutdown(wait=False)
         try:
             release_keep_awake()
         except Exception as e:
@@ -2650,22 +3458,6 @@ class MainWindow(QWidget):
         except Exception as e:
             print("Error stopping camera on close:", e)
 
-        # Then stop PulseManager (which also stops DAQ)
-        try:
-            if self.pulse_manager is not None:
-                self.pulse_manager.stop()
-                self.pulse_manager = None
-        except Exception as e:
-            print("Error stopping PulseManager on close:", e)
-
-        # If for some reason PulseManager was never started but DAQ was:
-        try:
-            if self.daq is not None:
-                self.daq.stop()
-                self.daq = None
-        except Exception as e:
-            print("Error stopping DAQ on close:", e)
-
         try:
             self.power_status_timer.stop()
             self._stop_mic_preview()
@@ -2678,17 +3470,6 @@ class MainWindow(QWidget):
 def main():
     app = QApplication(sys.argv)
     window = MainWindow()
-
-    # Register cleanup on crash or normal exit
-    def _cleanup_on_exit():
-        try:
-            if getattr(window, "daq", None) is not None:
-                window.daq.stop()
-                print("DAQ disconnected (atexit).")
-        except Exception as e:
-            print("Error during DAQ atexit cleanup:", e)
-
-    atexit.register(_cleanup_on_exit)
 
     window.show()
     sys.exit(app.exec())

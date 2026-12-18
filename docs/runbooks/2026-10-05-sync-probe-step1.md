@@ -118,7 +118,7 @@ python scripts\sync_probe.py skew --fps 60 --seconds 60
 This uses the **real recorder**, so the data looks exactly like experiment data.
 
 ### 3.1 Place the LED
-- [ ] The LED is in view of **both** cameras: check it in the recorder's Preview.
+- [ ] The LED is in view of **both** cameras: check it in the recorder's preview (**Start preview**).
 - [ ] It is away from where hands will be, and not behind the board.
 - [ ] It looks small and bright, without a big bloom. If it blooms, tilt it away a little or add a diffuser or tape.
 
@@ -136,14 +136,14 @@ python heartbeat.py --line Dev1/port0/line0 --out D:\sync-logs --min-interval 2 
 - [ ] The terminal prints one line per pulse, and the LED blinks every 2–4 s.
 
 ### 3.3 Record at 30 fps (10 min)
-1. Start the recorder GUI as usual. Do **not** set `SLEEVE_VIDEO_GUI_NI=1`: the heartbeat owns the DAQ.
-2. **Detect camera** → both cameras appear.
-3. Set **30 fps**. Leave **MJPEG** ticked (the default at 30 fps).
-4. **Start Recording**, wait **10 min**, then **Stop Recording**.
+1. Start the recorder GUI as usual. The GUI has no DAQ switch any more (removed in commit c45e8ff): the heartbeat owns the DAQ.
+2. **Detect cameras** → both cameras appear (the **Cameras** chip says "Cameras: 2 detected"), then **Start preview**.
+3. Set **30 fps** (**Settings…** → **Recording** tab, **Frame rate**; it can be changed once the preview runs). Leave **"Compress recordings (MJPEG)"** ticked (the default at 30 fps).
+4. **● Start recording**, wait **10 min**, then **■ Stop recording**.
 
 ### 3.4 Record at 60 fps (5 min)
-1. Set **60 fps**, and **tick MJPEG** by hand (at 60 fps the default is uncompressed).
-2. **Start Recording**, wait **5 min**, then **Stop Recording**.
+1. Set **60 fps** and **tick "Compress recordings (MJPEG)"** by hand (both in **Settings…** → **Recording**) (at 60 fps the default is uncompressed).
+2. **● Start recording**, wait **5 min**, then **■ Stop recording**.
 
 The lengths are chosen so each camera's video stays in one file; the analysis script reads one video file at a time.
 
@@ -184,4 +184,4 @@ Copy them to the server, or tell me where they are. For the optional check in 3.
 | `No module named multi_camera_probe` | Run it as `python scripts\sync_probe.py` from the repo root, not from inside `scripts\` with a different path |
 | A camera shows `High-Speed` / not SuperSpeed | Different port or cable; use the ones from the experiment and check the dock |
 | Gaps or errors > 0 | Note the camera and fps, and run `python scripts\multi_camera_probe.py --fps 30 60` to compare with earlier results |
-| Heartbeat says the line is busy | Another program owns the DAQ line (an old heartbeat, or the GUI with `SLEEVE_VIDEO_GUI_NI=1`) |
+| Heartbeat says the line is busy | Another program owns the DAQ line (an old heartbeat, or an old GUI version started with `SLEEVE_VIDEO_GUI_NI=1`; the current GUI has no DAQ switch) |

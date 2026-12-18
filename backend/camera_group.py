@@ -223,8 +223,12 @@ class CameraGroup:
         fps_of: Callable[[CameraSlot], float],
         *,
         best_effort: bool = False,
+        segment_seconds: float | None = None,
     ) -> GroupResult:
         """Ask every camera to start recording.
+
+        segment_seconds (optional) is handed to every camera's start; None leaves
+        each camera to read the environment variable.
 
         All-or-nothing by default. best_effort=True keeps whichever cameras
         accepted, for an unattended resume that should record with what is
@@ -238,17 +242,28 @@ class CameraGroup:
             for name in ("prepare_recording", "begin_recording", "abort_prepared")
         )
         if two_phase:
-            return self._start_recording_two_phase(order, paths_for, fps_of, best_effort)
-        return self._start_recording_single_phase(order, paths_for, fps_of, best_effort)
+            return self._start_recording_two_phase(
+                order, paths_for, fps_of, best_effort, self._seg_kwargs(segment_seconds)
+            )
+        return self._start_recording_single_phase(
+            order, paths_for, fps_of, best_effort, self._seg_kwargs(segment_seconds)
+        )
 
-    def _start_recording_two_phase(self, order, paths_for, fps_of, best_effort) -> GroupResult:
+    @staticmethod
+    def _seg_kwargs(segment_seconds: float | None) -> dict:
+        return {} if segment_seconds is None else {"segment_seconds": segment_seconds}
+
+    def _start_recording_two_phase(
+        self, order, paths_for, fps_of, best_effort, seg_kwargs=None
+    ) -> GroupResult:
+        seg_kwargs = seg_kwargs or {}
         prepared: list[CameraSlot] = []
         outcomes: list[SlotOutcome] = []
         failures: list[str] = []
         for slot in order:
             try:
                 ok, message = slot.controller.prepare_recording(
-                    paths_for(slot), fps=fps_of(slot)
+                    paths_for(slot), fps=fps_of(slot), **seg_kwargs
                 )
             except Exception as exc:
                 ok, message = False, f"{exc.__class__.__name__}: {exc}"
@@ -304,14 +319,17 @@ class CameraGroup:
             except Exception:
                 pass
 
-    def _start_recording_single_phase(self, order, paths_for, fps_of, best_effort) -> GroupResult:
+    def _start_recording_single_phase(
+        self, order, paths_for, fps_of, best_effort, seg_kwargs=None
+    ) -> GroupResult:
+        seg_kwargs = seg_kwargs or {}
         started: list[CameraSlot] = []
         outcomes: list[SlotOutcome] = []
         failures: list[str] = []
         for slot in order:
             try:
                 ok, message = slot.controller.start_recording(
-                    paths_for(slot), fps=fps_of(slot)
+                    paths_for(slot), fps=fps_of(slot), **seg_kwargs
                 )
             except Exception as exc:
                 ok, message = False, f"{exc.__class__.__name__}: {exc}"
